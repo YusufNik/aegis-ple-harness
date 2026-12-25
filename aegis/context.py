@@ -79,6 +79,30 @@ class ConstraintLedger:
     return "\n\n".join(parts)
 
 
+def strip_thinking_after(
+    messages: list[dict[str, Any]], first_mutated_idx: int
+) -> int:
+  """Strips `thinking_blocks` from all `assistant` messages at index > `first_mutated_idx`.
+
+  Claude cryptographically binds every `thinking` block signature to the exact
+  preceding conversation prefix. Mutating any message at `first_mutated_idx`
+  invalidates the signatures of all later assistant turns, while assistant
+  turns at index <= `first_mutated_idx` retain valid signatures.
+  """
+  stripped = 0
+  for idx in range(first_mutated_idx + 1, len(messages)):
+    m = messages[idx]
+    if m.get("role") != "assistant":
+      continue
+    had_top = bool(m.get("thinking_blocks"))
+    psf = m.get("provider_specific_fields")
+    had_psf = isinstance(psf, dict) and bool(psf.get("thinking_blocks"))
+    if had_top or had_psf:
+      drop_thinking(m)
+      stripped += 1
+  return stripped
+
+
 def _clip(text: str, limit: int) -> str:
   if len(text) <= limit:
     return text
@@ -176,6 +200,7 @@ class ContextManager:
         i for i in range(len(messages)) if i in unread
     ]
     pruned = 0
+    first_mutated: int | None = None
     for idx in order:
       if total <= max_b64_bytes:
         break
@@ -199,10 +224,18 @@ class ContextManager:
         )
         total -= b
         pruned += 1
+        first_mutated = (
+            idx if first_mutated is None else min(first_mutated, idx)
+        )
       elif msg.get("_aegis_images"):
         msg.pop("_aegis_images", None)
         total -= b
         pruned += 1
+        first_mutated = (
+            idx if first_mutated is None else min(first_mutated, idx)
+        )
+    if first_mutated is not None:
+      strip_thinking_after(messages, first_mutated)
     return pruned
 
   @staticmethod
@@ -238,6 +271,7 @@ class ContextManager:
     target = int(threshold * STAGE1_TARGET_RATIO)
     est = max(self.estimate_tokens(messages), reported_tokens if force else 0)
     trimmed = 0
+    first_mutated: int | None = None
 
     # 1a. Prune stale visual inspection messages (OpenAI-style _aegis_visual).
     # When force=True, ALWAYS prune all non-unread images regardless of `est`.
@@ -272,6 +306,9 @@ class ContextManager:
         )
         est -= img_count * IMAGE_TOKEN_ESTIMATE
         trimmed += 1
+        first_mutated = (
+            idx if first_mutated is None else min(first_mutated, idx)
+        )
 
     # 1b. Prune stale _aegis_images attached to Anthropic tool results
     anth_img_indices = [
@@ -288,6 +325,9 @@ class ContextManager:
         messages[idx].pop("_aegis_images", None)
         est -= count * IMAGE_TOKEN_ESTIMATE
         trimmed += 1
+        first_mutated = (
+            idx if first_mutated is None else min(first_mutated, idx)
+        )
 
     # 1c. Batch-trim stale large read/exec tool outputs down to ~65% of
     # threshold so prompt caching stays stable across subsequent turns.
@@ -317,7 +357,12 @@ class ContextManager:
         )
         est -= saved
         trimmed += 1
+        first_mutated = (
+            idx if first_mutated is None else min(first_mutated, idx)
+        )
 
+    if first_mutated is not None:
+      strip_thinking_after(messages, first_mutated)
     return trimmed > 0, trimmed
 
   async def stage2_summarize(
@@ -469,6 +514,7 @@ class ContextManager:
       return False
 
     changed = False
+    first_mutated: int | None = None
     # First drop images inside unread visual messages if any
     for idx in unread_idx:
       m = messages[idx]
@@ -479,18 +525,26 @@ class ContextManager:
         ):
           m["content"] = "[Visual image dropped due to emergency context overflow]"
           changed = True
+          first_mutated = (
+              idx if first_mutated is None else min(first_mutated, idx)
+          )
       if m.get("_aegis_images"):
         m.pop("_aegis_images", None)
         changed = True
+        first_mutated = (
+            idx if first_mutated is None else min(first_mutated, idx)
+        )
 
     large_tools = [
-        messages[i]
+        (i, messages[i])
         for i in unread_idx
         if messages[i].get("role") == "tool"
         and isinstance(messages[i].get("content"), str)
         and len(messages[i]["content"]) > 2 * UNREAD_KEEP_CHARS
     ]
     if not large_tools:
+      if first_mutated is not None:
+        strip_thinking_after(messages, first_mutated)
       return changed
 
     share: int | None = None
@@ -498,14 +552,19 @@ class ContextManager:
       threshold = self.compact_threshold(context_window, output_ceiling)
       rest = (
           self.estimate_tokens(messages)
-          - sum(len(m["content"]) for m in large_tools) // 4
+          - sum(len(m["content"]) for _, m in large_tools) // 4
       )
       avail_tokens = max(0, threshold - rest)
       share = (avail_tokens * 4) // len(large_tools)
 
-    for m in large_tools:
+    for idx, m in large_tools:
       size = len(m["content"])
       keep = size // 2 if share is None or share >= size - 100 else share
       m["content"] = _clip(m["content"], max(UNREAD_KEEP_CHARS, keep))
       changed = True
+      first_mutated = (
+          idx if first_mutated is None else min(first_mutated, idx)
+      )
+    if first_mutated is not None:
+      strip_thinking_after(messages, first_mutated)
     return changed

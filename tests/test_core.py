@@ -251,6 +251,11 @@ def test_model_quirk_table_and_effort_routing() -> None:
     assert "literal printed code coefficients" in p_low
     assert "per-document clause attribution" in p_low
     assert "primary member" in p_low and "capacit" in p_low
+  for prompt in (WORKER_SYSTEM_PROMPT, VERIFIER_SYSTEM_PROMPT):
+    p_low = prompt.lower()
+    assert "row-cap triage" in p_low
+    assert "groundwater/buoyancy/submerged-unit-weight" in p_low
+    assert "design_basis.md" in p_low
 
   # v2.0: step_down_effort ladder on Gemini vs no-mid-convo-change on Claude
   assert step_down_effort(neon, "xhigh") == "high"
@@ -1286,6 +1291,142 @@ def test_v2_thinking_length_recovery_checkpoint_and_deliverable_guard() -> None:
     assert seen_efforts == ["medium", "high", "medium", "medium", "high"]
 
   asyncio.run(_run())
+
+
+def test_v23_claude_thinking_signature_stripping_on_trim_prune_and_400_remedy() -> None:
+  """Verifies v2.3 Claude thinking_blocks binding fixes across stage1_trim, image prune & HTTP 400."""
+  cm = ContextManager(compact_at_tokens=500, keep_recent_results=1, keep_recent_visuals=1)
+  big_out = "D" * 2000
+
+  # 1. stage1_trim: assistant BEFORE first mutated index keeps thinking_blocks;
+  #    ALL assistants AFTER first mutated index have thinking_blocks stripped!
+  msgs_trim: list[dict[str, Any]] = [
+      {"role": "system", "content": "sys"},
+      {"role": "user", "content": "task"},
+      {
+          "role": "assistant",
+          "content": "step 0",
+          "thinking_blocks": [{"type": "thinking", "thinking": "t0", "signature": "sig0"}],
+          "tool_calls": [{"id": "c0", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}],
+      },
+      {"role": "tool", "tool_call_id": "c0", "content": "short ok"},
+      {
+          "role": "assistant",
+          "content": "step 1",
+          "thinking_blocks": [{"type": "thinking", "thinking": "t1", "signature": "sig1"}],
+          "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}],
+      },
+      {"role": "tool", "tool_call_id": "c1", "content": big_out},
+      {
+          "role": "assistant",
+          "content": "step 2",
+          "thinking_blocks": [{"type": "thinking", "thinking": "t2", "signature": "sig2"}],
+          "provider_specific_fields": {
+              "thinking_blocks": [{"type": "thinking", "thinking": "t2", "signature": "sig2"}]
+          },
+          "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}],
+      },
+      {"role": "tool", "tool_call_id": "c2", "content": "latest"},
+  ]
+  did_s1, trimmed = cm.stage1_trim(msgs_trim, force=False)
+  assert did_s1 and trimmed == 1
+  assert "thinking_blocks" in msgs_trim[2]
+  assert "thinking_blocks" in msgs_trim[4]
+  assert "thinking_blocks" not in msgs_trim[6]
+  assert "provider_specific_fields" not in msgs_trim[6]
+
+  # 2. enforce_image_byte_budget: preserves prefix assistant thinking_blocks, strips downstream!
+  big_b64 = "Z" * 1000
+  msgs_img: list[dict[str, Any]] = [
+      {"role": "system", "content": "sys"},
+      {"role": "user", "content": "task"},
+      {
+          "role": "assistant",
+          "content": "render 1",
+          "thinking_blocks": [{"type": "thinking", "thinking": "a0", "signature": "sa0"}],
+      },
+      {
+          "role": "user",
+          "_aegis_visual": True,
+          "content": [
+              {"type": "text", "text": "[Visual inspection: old]"},
+              {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{big_b64}"}},
+          ],
+      },
+      {
+          "role": "assistant",
+          "content": "render 2",
+          "thinking_blocks": [{"type": "thinking", "thinking": "a1", "signature": "sa1"}],
+      },
+      {
+          "role": "user",
+          "_aegis_visual": True,
+          "content": [
+              {"type": "text", "text": "[Visual inspection: new]"},
+              {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{big_b64}"}},
+          ],
+      },
+  ]
+  assert cm.enforce_image_byte_budget(msgs_img, max_b64_bytes=1200) == 1
+  assert "thinking_blocks" in msgs_img[2]
+  assert "thinking_blocks" not in msgs_img[4]
+
+  # 3. HTTP 400 Invalid signature in thinking block -> _remedy strips ALL thinking_blocks & retries!
+  async def _test_400_sig() -> None:
+    seen_payloads: list[dict[str, Any]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+      body = json.loads(req.content.decode())
+      seen_payloads.append(body)
+      if len(seen_payloads) == 1:
+        return httpx.Response(
+            400,
+            text=(
+                "Invalid `signature` in `thinking` block. The block is bound to a "
+                "different conversation. Content before this block differs from "
+                "when it was created, first at `messages.2.content.0`."
+            ),
+        )
+      sse = (
+          'data: {"choices":[{"delta":{"content":"recovered-opus"},"finish_reason":"stop"}],'
+          '"usage":{"prompt_tokens":100,"completion_tokens":10}}\n\n'
+          "data: [DONE]\n\n"
+      )
+      return httpx.Response(
+          200, headers={"content-type": "text/event-stream"}, content=sse.encode()
+      )
+
+    cfg = HarnessConfig.from_env(
+        {"MODEL_NAME": "claude-opus-5-5", "MODEL_BASE_URL": "http://mock.local/v1"}
+    )
+    history = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "task"},
+        {
+            "role": "assistant",
+            "content": "earlier",
+            "thinking_blocks": [{"type": "thinking", "thinking": "old", "signature": "stale_sig"}],
+        },
+        {"role": "user", "content": "continue"},
+    ]
+    llm = LLMClient(cfg, transport=httpx.MockTransport(handler))
+    try:
+      rep = await llm.complete(
+          messages=history,
+          tools=None,
+          session=FakeSession(),
+          effort="high",
+      )
+    finally:
+      await llm.aclose()
+
+    assert rep.text == "recovered-opus"
+    assert len(seen_payloads) == 2
+    assert "thinking_blocks" in seen_payloads[0]["messages"][2]
+    assert "thinking_blocks" not in seen_payloads[1]["messages"][2]
+    assert "thinking_blocks" not in history[2]
+
+  asyncio.run(_test_400_sig())
 
 
 def test_cancel_emits_done_within_10s_and_inflight_semaphore() -> None:

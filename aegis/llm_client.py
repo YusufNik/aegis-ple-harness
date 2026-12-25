@@ -53,6 +53,13 @@ UNSUPPORTED_RE = re.compile(
     r"|extra inputs are not permitted|unexpected keyword",
     re.I,
 )
+THINKING_SIGNATURE_RE = re.compile(
+    r"(?:invalid\s+`?signature`?.{0,100}`?thinking`?"
+    r"|`?thinking`?.{0,100}`?signature`?"
+    r"|bound to a different conversation"
+    r"|content before this block differs)",
+    re.I | re.S,
+)
 BAD_REQUEST_TYPES = frozenset({
     "invalid_request_error",
     "context_length_exceeded",
@@ -177,6 +184,19 @@ def drop_thinking(
     else:
       message.pop("provider_specific_fields", None)
   return message
+
+
+def strip_all_thinking_blocks(messages: list[dict[str, Any]]) -> int:
+  """Removes `thinking_blocks` from every message in `messages`; returns count stripped."""
+  stripped = 0
+  for m in messages:
+    had_top = bool(m.get("thinking_blocks"))
+    psf = m.get("provider_specific_fields")
+    had_psf = isinstance(psf, dict) and bool(psf.get("thinking_blocks"))
+    if had_top or had_psf:
+      drop_thinking(m)
+      stripped += 1
+  return stripped
 
 
 def parse_tool_arguments(call: dict[str, Any]) -> dict[str, Any] | str:
@@ -944,7 +964,18 @@ class LLMClient:
       self,
       error: str,
       on_context_full: Callable[[str], Awaitable[bool]] | None = None,
+      messages: list[dict[str, Any]] | None = None,
+      session: Any = None,
   ) -> bool:
+    if THINKING_SIGNATURE_RE.search(error) and messages is not None:
+      stripped = strip_all_thinking_blocks(messages)
+      if stripped > 0:
+        if session is not None:
+          await session.log(
+              f"llm: stripped {stripped} thinking_blocks after 400 signature"
+              " binding error; retrying cleanly"
+          )
+        return True
     if CONTEXT_FULL_RE.search(error):
       sent = self.max_output
       measured = self.learn_context(error)
@@ -1224,17 +1255,27 @@ class LLMClient:
         if exc.status_code == 413 and await self._remedy(
             f"request too large (HTTP 413): context length exceeded; {exc.body}",
             on_context_full,
+            messages=messages,
+            session=session,
         ):
           continue
         if exc.status_code == 400 and await self._remedy(
-            exc.body, on_context_full
+            exc.body,
+            on_context_full,
+            messages=messages,
+            session=session,
         ):
           continue
         if not (exc.status_code in (408, 409, 429) or exc.status_code >= 500):
           raise
         failure: Exception = exc
       except StreamBadRequest as exc:
-        if await self._remedy(str(exc), on_context_full):
+        if await self._remedy(
+            str(exc),
+            on_context_full,
+            messages=messages,
+            session=session,
+        ):
           continue
         raise
       except StreamCut as exc:
