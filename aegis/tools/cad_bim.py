@@ -503,15 +503,20 @@ def _audit_ifc_sync(
             if item["is_mep"]:
                 mep_elev_zones[zone] += 1
 
-    # 4. Sweep-and-prune 3D clash, same-service overlap & vertical tray-stack clearance
+    # 4. Sweep-and-prune 3D clash, micro-overlap & vertical tray-stack clearance
     excluded_pairs = _build_exclusion_pairs(model)
     sorted_boxes = sorted(aabbs, key=lambda item: item["bbox"][0])
+    hard_clashes: list[dict[str, Any]] = []
+    micro_overlaps: list[dict[str, Any]] = []
     same_service_clashes: list[dict[str, Any]] = []
     cross_service_clashes: list[dict[str, Any]] = []
     tray_clearance_violations: list[dict[str, Any]] = []
+    total_hard_clashes = 0
+    total_micro_overlaps = 0
     total_same_service = 0
     total_cross_service = 0
     total_tray_clearance_violations = 0
+    hard_clash_threshold_mm = 2.0
     mep_neighbor_count: Counter[int] = Counter()
     prox_tol_m = 0.05
 
@@ -588,7 +593,11 @@ def _audit_ifc_sync(
                             }
                         )
 
-            if ox <= clash_tol_m or oy <= clash_tol_m or oz <= clash_tol_m:
+            min_ov_m = min(ox, oy, oz)
+            if clash_tol_m > 0.0:
+                if min_ov_m < clash_tol_m - 1e-9:
+                    continue
+            elif min_ov_m <= 1e-9:
                 continue
 
             xy_area = shapely_box(ax0, ay0, ax1, ay1).intersection(
@@ -597,12 +606,15 @@ def _audit_ifc_sync(
             if xy_area <= 0.0:
                 continue
 
+            min_ov_mm = min_ov_m * 1000.0
+            is_hard_clash = min_ov_mm > hard_clash_threshold_mm
             is_same_service = a["service"] == b["service"]
             clash_entry = {
                 "kind": "same_service_joint_overlap" if is_same_service else "cross_service_clash",
-                "min_overlap_mm": round(min(ox, oy, oz) * 1000.0, 2),
-                "overlap_mm": [round(ox * 1000.0, 2), round(oy * 1000.0, 2), round(oz * 1000.0, 2)],
-                "overlap_volume_cm3": round(ox * oy * oz * 1e6, 2),
+                "severity": "hard_clash" if is_hard_clash else "micro_overlap",
+                "min_overlap_mm": round(min_ov_mm, 3),
+                "overlap_mm": [round(ox * 1000.0, 3), round(oy * 1000.0, 3), round(oz * 1000.0, 3)],
+                "overlap_volume_cm3": round(ox * oy * oz * 1e6, 3),
                 "a": {
                     "id": a["id"],
                     "global_id": a["global_id"],
@@ -618,6 +630,14 @@ def _audit_ifc_sync(
                     "service": b["service"],
                 },
             }
+            if is_hard_clash:
+                total_hard_clashes += 1
+                if len(hard_clashes) < max_clash_reports:
+                    hard_clashes.append(clash_entry)
+            else:
+                total_micro_overlaps += 1
+                if len(micro_overlaps) < max_clash_reports:
+                    micro_overlaps.append(clash_entry)
             if is_same_service:
                 total_same_service += 1
                 if len(same_service_clashes) < max_clash_reports:
@@ -688,13 +708,25 @@ def _audit_ifc_sync(
     issues: list[str] = []
     if not projects:
         issues.append("Missing IfcProject root entity")
+    if total_hard_clashes > 0:
+        issues.append(
+            f"{total_hard_clashes} hard 3D solid clash(es) (> {hard_clash_threshold_mm:.1f} mm)"
+        )
+    if total_micro_overlaps > 0:
+        issues.append(
+            f"{total_micro_overlaps} micro-overlap solid penetration(s) "
+            f"({clash_tol_mm:g}..{hard_clash_threshold_mm:.1f} mm). "
+            "Triangle-mesh BVH clash checkers flag any >0 mm solid penetration; "
+            "NEVER use artificial joint-overlap 'engage' offsets — use exact 0.0 mm "
+            "flush butt joints or explicit IFC fittings."
+        )
     if total_same_service > 0:
         issues.append(
-            f"{total_same_service} same-service joint overlap(s) exceeding {clash_tol_mm} mm"
+            f"{total_same_service} same-service joint overlap(s) >= {clash_tol_mm:g} mm"
         )
     if total_cross_service > 0:
         issues.append(
-            f"{total_cross_service} cross-service 3D clash(es) exceeding {clash_tol_mm} mm"
+            f"{total_cross_service} cross-service 3D clash(es) >= {clash_tol_mm:g} mm"
         )
     if total_tray_clearance_violations > 0:
         issues.append(
@@ -721,8 +753,10 @@ def _audit_ifc_sync(
             f"{missing_geom_count} physical element(s) lacked extractable 3D geometry and were omitted from clash checks"
         )
 
-    status = "fail" if (total_same_service > 0 or total_cross_service > 0 or not projects) else (
-        "warn" if issues else "pass"
+    status = (
+        "fail"
+        if (total_hard_clashes > 0 or total_micro_overlaps > 0 or not projects)
+        else ("warn" if issues else "pass")
     )
 
     return {
@@ -769,9 +803,14 @@ def _audit_ifc_sync(
         },
         "clashes": {
             "tolerance_mm": clash_tol_mm,
-            "total_clashes": total_same_service + total_cross_service,
+            "hard_clash_threshold_mm": hard_clash_threshold_mm,
+            "total_clashes": total_hard_clashes + total_micro_overlaps,
+            "hard_clash_count": total_hard_clashes,
+            "micro_overlap_count": total_micro_overlaps,
             "same_service_joint_overlap_count": total_same_service,
             "cross_service_clash_count": total_cross_service,
+            "hard_clashes": hard_clashes,
+            "micro_overlaps": micro_overlaps,
             "same_service_joint_overlaps": same_service_clashes,
             "cross_service_clashes": cross_service_clashes,
         },
@@ -802,7 +841,7 @@ async def handle_audit_ifc(args: dict[str, Any], ctx: ToolContext) -> ToolResult
     if not isinstance(path, str) or not path.strip():
         return ToolResult(text="error: 'path' must be a non-empty string", is_error=True)
 
-    clash_tol_mm = max(0.0, float(args.get("clash_tolerance_mm", 2.0)))
+    clash_tol_mm = max(0.0, float(args.get("clash_tolerance_mm", 0.1)))
     overhead_m = float(args.get("overhead_threshold_m", 2.0))
     underfloor_m = float(args.get("underfloor_threshold_m", 0.0))
     pset_prefix = args.get("pset_prefix")
@@ -1106,10 +1145,14 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "description": (
                 "Deterministically audit an IFC BIM model (IFC4/IFC2X3): checks schema, entity "
                 "counts, Pset_* property sets (including Pset_DCM_*), spatial containment & "
-                "orphan elements, 3D bounding-box clash & same-service joint overlap detection "
-                "(default >2 mm tolerance), cable-tray vs pipe/duct vertical stack clearance "
-                "(default >=300 mm), low-underside clear-height headroom diagnostics "
-                "(default 500..2600 mm above storey base), elevation zones, and MEP connectivity."
+                "orphan elements, 3D bounding-box clash & micro-overlap detection (default "
+                "0.1 mm tolerance, classifying hard_clashes >2.0 mm and micro_overlaps "
+                "0.1..2.0 mm — triangle-mesh BVH clash checkers flag any >0 mm solid "
+                "penetration, so NEVER use artificial joint-overlap 'engage' offsets; use "
+                "exact 0.0 mm flush butt joints or explicit IFC fittings), cable-tray vs "
+                "pipe/duct vertical stack clearance (default >=300 mm), low-underside "
+                "clear-height headroom diagnostics (default 500..2600 mm above storey base), "
+                "elevation zones, and MEP connectivity."
             ),
             "parameters": {
                 "type": "object",
@@ -1117,8 +1160,12 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "path": {"type": "string", "description": "Path to .ifc file in task workspace."},
                     "clash_tolerance_mm": {
                         "type": "number",
-                        "description": "Minimum 3D overlap along all axes (in mm) to flag as a clash (default 2.0).",
-                        "default": 2.0,
+                        "description": (
+                            "Minimum 3D overlap along all axes (in mm) to flag as a micro-overlap "
+                            "or hard clash (default 0.1; >2.0 mm classified as hard_clash, "
+                            "0.1..2.0 mm as micro_overlap)."
+                        ),
+                        "default": 0.1,
                     },
                     "overhead_threshold_m": {
                         "type": "number",

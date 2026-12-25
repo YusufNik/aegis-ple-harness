@@ -33,7 +33,10 @@ from aegis.mcp_client import (
 )
 from aegis.orchestrator import (
     AegisOrchestrator,
+    INTAKE_SYSTEM_PROMPT,
     MAX_VERIFIER_TURNS,
+    VERIFIER_SYSTEM_PROMPT,
+    WORKER_SYSTEM_PROMPT,
     _is_pass_verdict,
     is_trivial_task,
 )
@@ -217,12 +220,30 @@ def test_model_quirk_table_and_effort_routing() -> None:
   assert select_effort(opus, "verify", cfg) == "max"
   assert select_effort(gemma, "solve", cfg) is None
 
-  # v2.0: full native 65,536 max_output_tokens unlocked for Gemini 4 / Helium
+  # v2.0 + v2.1: full native 65,536 max_output_tokens, 260k Gemini compact_at,
+  # and default max_fix_rounds=1 for Pareto cost efficiency
   assert cfg.max_output_tokens == 65_536
+  assert cfg.compact_at_tokens == 260_000
+  assert cfg.max_fix_rounds == 1
   cfg_neon = HarnessConfig.from_env({"MODEL_NAME": "gemini-4-neon"})
   assert cfg_neon.max_output_tokens == 65_536
-  cfg_opus = HarnessConfig.from_env({"MODEL_NAME": "claude-opus-5-5"})
+  assert cfg_neon.compact_at_tokens == 260_000
+  assert cfg_neon.max_fix_rounds == 1
+  assert resolve_model_spec("gemini-4-custom-preview").default_compact_at == 260_000
+  assert resolve_model_spec("gemini-3.8-flash").default_compact_at == 260_000
+  cfg_opus = HarnessConfig.from_env(
+      {"MODEL_NAME": "claude-opus-5-5", "AEGIS_MAX_FIX_ROUNDS": "2"}
+  )
   assert cfg_opus.max_output_tokens == 32_000
+  assert cfg_opus.compact_at_tokens == 160_000
+  assert cfg_opus.max_fix_rounds == 2
+
+  # v2.1 prompt protocol guards (traceability, exact demands vs capacity margin,
+  # 0.1 mm clash / 0.0 mm flush geometry, zero cosmetic-polish verifier rejections)
+  assert "Document-to-Register" in INTAKE_SYSTEM_PROMPT
+  assert "0.0 mm" in WORKER_SYSTEM_PROMPT and "DCR <=" in WORKER_SYSTEM_PROMPT
+  assert "0.1 mm" in VERIFIER_SYSTEM_PROMPT
+  assert "NEVER reject or trigger a fix round solely for cosmetic" in VERIFIER_SYSTEM_PROMPT
 
   # v2.0: step_down_effort ladder on Gemini vs no-mid-convo-change on Claude
   assert step_down_effort(neon, "xhigh") == "high"
@@ -1046,6 +1067,7 @@ def test_orchestrator_four_phase_intake_worker_verifier_fix_flow() -> None:
         "MODEL_API_KEY": "test-proxy-token",
         "AEGIS_ENABLE_VERIFIER": "1",
         "AEGIS_ENABLE_EFFORT_ROUTING": "1",
+        "AEGIS_MAX_FIX_ROUNDS": "2",
     })
     session = FakeSession(
         instruction=(
@@ -1074,6 +1096,81 @@ def test_orchestrator_four_phase_intake_worker_verifier_fix_flow() -> None:
     assert verifier_req["reasoning_effort"] == "xhigh"
     verifier_tools = {t["function"]["name"] for t in verifier_req["tools"]}
     assert "write_file" not in verifier_tools
+
+  asyncio.run(_run())
+
+
+def test_v21_default_single_fix_round_stops_before_verifier_r2() -> None:
+  """Verifies v2.1 default `max_fix_rounds=1` runs Verifier R1 + Fix R1 and skips R2."""
+
+  async def _run() -> None:
+    turn_scripts = [
+        {"content": "Plan: write /app/report.txt"},
+        {
+            "tool_calls": [{
+                "id": "w1",
+                "name": "write_file",
+                "arguments": json.dumps({"path": "/app/report.txt", "content": "V1"}),
+            }]
+        },
+        {"content": "Wrote V1."},
+        {"content": "[CRITICAL G-GATE] Update /app/report.txt to V2."},
+        {
+            "tool_calls": [{
+                "id": "w2",
+                "name": "write_file",
+                "arguments": json.dumps({"path": "/app/report.txt", "content": "V2"}),
+            }]
+        },
+        {"content": "Fixed /app/report.txt to V2."},
+    ]
+    calls = {"n": 0}
+
+    def handler(_req: httpx.Request) -> httpx.Response:
+      calls["n"] += 1
+      script = turn_scripts.pop(0)
+      if "tool_calls" in script:
+        delta = {
+            "tool_calls": [
+                {
+                    "index": 0,
+                    "id": tc["id"],
+                    "type": "function",
+                    "function": {"name": tc["name"], "arguments": tc["arguments"]},
+                }
+                for tc in script["tool_calls"]
+            ]
+        }
+        finish = "tool_calls"
+      else:
+        delta = {"content": script["content"]}
+        finish = "stop"
+      sse = (
+          f"data: {json.dumps({'choices': [{'delta': delta, 'finish_reason': finish}], 'usage': {'prompt_tokens': 100, 'completion_tokens': 10}})}\n\n"
+          "data: [DONE]\n\n"
+      )
+      return httpx.Response(
+          200, headers={"content-type": "text/event-stream"}, content=sse.encode()
+      )
+
+    cfg = HarnessConfig.from_env({
+        "MODEL_NAME": "gemini-4-neon",
+        "MODEL_BASE_URL": "http://mock.local/v1",
+        "MODEL_API_KEY": "test-proxy-token",
+    })
+    assert cfg.max_fix_rounds == 1
+    session = FakeSession(
+        instruction="Design roof diaphragm and write /app/report.txt " + ("details " * 40),
+        time_left_sec=3600.0,
+    )
+    llm = LLMClient(cfg, transport=httpx.MockTransport(handler))
+    orch = AegisOrchestrator(session, cfg, llm=llm)
+    final = await orch.run()
+    await llm.aclose()
+
+    assert calls["n"] == 6  # Intake + Solve(2) + Verify R1 + Fix R1(2), NO Verify R2!
+    assert session.files["/app/report.txt"] == b"V2"
+    assert "V2" in final
 
   asyncio.run(_run())
 

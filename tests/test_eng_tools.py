@@ -1237,3 +1237,99 @@ def test_v2_mep_clearance_and_compact_vlm_budget(env: Any) -> None:
     assert res_crop.images[0].mime_type == "image/png"
 
     assert list(scratch.iterdir()) == []
+
+
+# ---------------------------------------------------------------------------
+# 8. AEGIS-PLE v2.1 regression tests (#70): IFC 0.1 mm micro-overlap gate
+# ---------------------------------------------------------------------------
+
+
+def test_v21_ifc_micro_overlap_gate(env: Any) -> None:
+    _, ctx, workdir, scratch = env
+
+    ifc_micro = workdir / "mep_micro_overlap.ifc"
+    m = ifcopenshell.api.run("project.create_file", version="IFC4")
+    proj = ifcopenshell.api.run("root.create_entity", m, ifc_class="IfcProject", name="Hall")
+    ifcopenshell.api.run("unit.assign_unit", m, length={"is_metric": True, "raw": "METERS"})
+    mctx = ifcopenshell.api.run("context.add_context", m, context_type="Model")
+    bctx = ifcopenshell.api.run(
+        "context.add_context",
+        m,
+        context_type="Model",
+        context_identifier="Body",
+        target_view="MODEL_VIEW",
+        parent=mctx,
+    )
+    site = ifcopenshell.api.run("root.create_entity", m, ifc_class="IfcSite", name="S")
+    bldg = ifcopenshell.api.run("root.create_entity", m, ifc_class="IfcBuilding", name="B")
+    st = ifcopenshell.api.run("root.create_entity", m, ifc_class="IfcBuildingStorey", name="L1")
+    st.Elevation = 0.0
+    ifcopenshell.api.run("aggregate.assign_object", m, relating_object=proj, products=[site])
+    ifcopenshell.api.run("aggregate.assign_object", m, relating_object=site, products=[bldg])
+    ifcopenshell.api.run("aggregate.assign_object", m, relating_object=bldg, products=[st])
+
+    # Pair 1: Intentional 1.0 mm same-service "engage" penetration ([0.0, 2.0] vs [1.999, 4.0])
+    _add_box_product(
+        m,
+        ifc_class="IfcPipeSegment",
+        name="CHW-ENGAGE-1",
+        origin=(0.0, 0.0, 3.0),
+        size=(2.0, 0.2, 0.2),
+        storey=st,
+        body_ctx=bctx,
+        pset_name="Pset_DCM_Routing",
+        pset_props={"Service": "CHW"},
+    )
+    _add_box_product(
+        m,
+        ifc_class="IfcPipeSegment",
+        name="CHW-ENGAGE-2",
+        origin=(1.999, 0.0, 3.0),
+        size=(2.0, 0.2, 0.2),
+        storey=st,
+        body_ctx=bctx,
+        pset_name="Pset_DCM_Routing",
+        pset_props={"Service": "CHW"},
+    )
+
+    # Pair 2: Exact 0.0 mm flush butt joint ([0.0, 2.0] vs [2.0, 4.0]) -> MUST PASS!
+    _add_box_product(
+        m,
+        ifc_class="IfcPipeSegment",
+        name="CHW-FLUSH-1",
+        origin=(0.0, 2.0, 3.0),
+        size=(2.0, 0.2, 0.2),
+        storey=st,
+        body_ctx=bctx,
+        pset_name="Pset_DCM_Routing",
+        pset_props={"Service": "CHW"},
+    )
+    _add_box_product(
+        m,
+        ifc_class="IfcPipeSegment",
+        name="CHW-FLUSH-2",
+        origin=(2.0, 2.0, 3.0),
+        size=(2.0, 0.2, 0.2),
+        storey=st,
+        body_ctx=bctx,
+        pset_name="Pset_DCM_Routing",
+        pset_props={"Service": "CHW"},
+    )
+    m.write(str(ifc_micro))
+
+    # Default audit_ifc (clash_tolerance_mm defaults to 0.1 mm) MUST catch the 1.0 mm overlap!
+    res = asyncio.run(execute_tool("audit_ifc", {"path": "mep_micro_overlap.ifc"}, ctx))
+    assert not res.is_error
+    data = json.loads(res.text)
+    assert data["status"] == "fail"
+    clashes = data["clashes"]
+    assert clashes["tolerance_mm"] == pytest.approx(0.1)
+    assert clashes["hard_clash_count"] == 0
+    assert clashes["micro_overlap_count"] == 1
+    assert clashes["total_clashes"] == 1
+    mo = clashes["micro_overlaps"][0]
+    assert mo["severity"] == "micro_overlap"
+    assert mo["min_overlap_mm"] == pytest.approx(1.0, abs=0.05)
+    assert {mo["a"]["name"], mo["b"]["name"]} == {"CHW-ENGAGE-1", "CHW-ENGAGE-2"}
+    assert any("BVH" in issue and "0.0 mm" in issue for issue in data["issues"])
+    assert list(scratch.iterdir()) == []
