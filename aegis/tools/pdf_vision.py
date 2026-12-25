@@ -39,14 +39,20 @@ _MAX_SEARCH_MATCHES = 100
 _MAX_GRID_DIM = 6
 _MAX_AUTO_TILES = 4
 _MAX_RENDER_PIXELS_SIDE = 2400
+_MAX_FULL_PAGE_PIXELS_SIDE = 1600
 
 
-def _capped_dpi(requested_dpi: int, width_pt: float, height_pt: float) -> int:
-    """Cap render DPI so the longest pixel edge stays <= _MAX_RENDER_PIXELS_SIDE (prevents OOM)."""
+def _capped_dpi(
+    requested_dpi: int,
+    width_pt: float,
+    height_pt: float,
+    max_pixels_side: int = _MAX_RENDER_PIXELS_SIDE,
+) -> int:
+    """Cap render DPI so the longest pixel edge stays <= ``max_pixels_side`` (prevents OOM)."""
     max_in = max(width_pt, height_pt) / 72.0
     if max_in <= 1e-6:
         return requested_dpi
-    max_safe_dpi = int(_MAX_RENDER_PIXELS_SIDE / max_in)
+    max_safe_dpi = int(max_pixels_side / max_in)
     return max(36, min(requested_dpi, max_safe_dpi))
 
 
@@ -282,7 +288,10 @@ def _render_pdf_page_sync(
                 rect.y0 + y1 * rect.height,
             )
         target_rect = clip_rect if clip_rect is not None else rect
-        effective_dpi = _capped_dpi(dpi, float(target_rect.width), float(target_rect.height))
+        max_px = _MAX_RENDER_PIXELS_SIDE if crop is not None else _MAX_FULL_PAGE_PIXELS_SIDE
+        effective_dpi = _capped_dpi(
+            dpi, float(target_rect.width), float(target_rect.height), max_pixels_side=max_px
+        )
         pix = pg.get_pixmap(dpi=effective_dpi, clip=clip_rect, alpha=False)
         png_bytes = pix.tobytes("png")
         page_count = doc.page_count
@@ -295,7 +304,11 @@ def _render_pdf_page_sync(
         if crop is None
         else f"{posixpath.basename(resolved)} p.{page_num} crop {[round(c, 3) for c in crop]}"
     )
-    img_block, info = encode_image_for_vlm(png_bytes, label=label)
+    img_block, info = encode_image_for_vlm(
+        png_bytes,
+        label=label,
+        preserve_crop_detail=(crop is not None),
+    )
     return json_result(
         {
             "path": resolved,

@@ -14,6 +14,7 @@ from aegis.config import (
     TokenTelemetry,
     resolve_model_spec,
     select_effort,
+    step_down_effort,
 )
 from aegis.context import ConstraintLedger, ContextManager
 from aegis.llm_client import (
@@ -32,6 +33,7 @@ from aegis.mcp_client import (
 )
 from aegis.orchestrator import (
     AegisOrchestrator,
+    MAX_VERIFIER_TURNS,
     _is_pass_verdict,
     is_trivial_task,
 )
@@ -206,10 +208,30 @@ def test_model_quirk_table_and_effort_routing() -> None:
   assert cfg.enable_eng_tools is False
   assert select_effort(helium, "trivial", cfg) == "minimal"
   assert select_effort(helium, "intake", cfg) == "medium"
-  assert select_effort(helium, "solve", cfg) == "xhigh"
+  assert select_effort(helium, "solve", cfg) == "high"
+  assert select_effort(helium, "verify", cfg) == "xhigh"
   assert select_effort(neon, "trivial", cfg) == "low"
-  assert select_effort(opus, "solve", cfg) == "max"
+  assert select_effort(neon, "solve", cfg) == "high"
+  assert select_effort(neon, "verify", cfg) == "xhigh"
+  assert select_effort(opus, "solve", cfg) == "high"
+  assert select_effort(opus, "verify", cfg) == "max"
   assert select_effort(gemma, "solve", cfg) is None
+
+  # v2.0: full native 65,536 max_output_tokens unlocked for Gemini 4 / Helium
+  assert cfg.max_output_tokens == 65_536
+  cfg_neon = HarnessConfig.from_env({"MODEL_NAME": "gemini-4-neon"})
+  assert cfg_neon.max_output_tokens == 65_536
+  cfg_opus = HarnessConfig.from_env({"MODEL_NAME": "claude-opus-5-5"})
+  assert cfg_opus.max_output_tokens == 32_000
+
+  # v2.0: step_down_effort ladder on Gemini vs no-mid-convo-change on Claude
+  assert step_down_effort(neon, "xhigh") == "high"
+  assert step_down_effort(neon, "high") == "medium"
+  assert step_down_effort(neon, "medium") == "low"
+  assert step_down_effort(neon, "low") is None
+  assert step_down_effort(helium, "low") == "minimal"
+  assert step_down_effort(opus, "max") is None
+  assert MAX_VERIFIER_TURNS == 10
 
   # Override "max" on Gemini coerces safely to "xhigh"
   cfg_override = HarnessConfig.from_env(
@@ -1046,11 +1068,118 @@ def test_orchestrator_four_phase_intake_worker_verifier_fix_flow() -> None:
     assert seen_requests[0]["reasoning_effort"] == "medium"
     worker_tools = {t["function"]["name"] for t in seen_requests[1]["tools"]}
     assert "write_file" in worker_tools
-    assert seen_requests[1]["reasoning_effort"] == "xhigh"
+    assert seen_requests[1]["reasoning_effort"] == "high"
     verifier_req = seen_requests[3]
     assert len(verifier_req["messages"]) == 2
+    assert verifier_req["reasoning_effort"] == "xhigh"
     verifier_tools = {t["function"]["name"] for t in verifier_req["tools"]}
     assert "write_file" not in verifier_tools
+
+  asyncio.run(_run())
+
+
+def test_v2_thinking_length_recovery_checkpoint_and_deliverable_guard() -> None:
+  """Verifies v2.0 thinking-only length recovery, early checkpoint & deliverable guard."""
+
+  async def _run() -> None:
+    # 1. Early checkpoint triggers at min(35m, 25% total) OR turn 40 (NOT 151 min on 6h!)
+    cfg = HarnessConfig.from_env({
+        "MODEL_NAME": "gemini-4-neon",
+        "MODEL_BASE_URL": "http://mock.local/v1",
+        "MODEL_API_KEY": "test-proxy-token",
+        "AEGIS_ENABLE_VERIFIER": "0",
+        "AEGIS_ENABLE_EFFORT_ROUTING": "1",
+    })
+    sess_6h = FakeSession(
+        instruction="Cooling water flush plan " + ("spec " * 100),
+        time_left_sec=21_600.0,  # 6 hours
+    )
+    orch_6h = AegisOrchestrator(sess_6h, cfg)
+    try:
+      assert orch_6h._should_trigger_checkpoint(turns=5, left=21_600.0 - 1800.0) is False  # 30m < 35m
+      assert orch_6h._should_trigger_checkpoint(turns=5, left=21_600.0 - 2100.0) is True   # 35m >= 35m
+      assert orch_6h._should_trigger_checkpoint(turns=40, left=21_500.0) is True           # turn 40
+    finally:
+      await orch_6h.llm.aclose()
+
+    # 2. Thinking-only length exhaustion steps down effort, prunes >2 MiB image,
+    #    and deliverable guard prevents exiting Solve with 0 files written!
+    huge_b64 = "B" * (2_500_000)
+    seen_efforts: list[str] = []
+    turn_idx = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+      body = json.loads(request.content.decode())
+      seen_efforts.append(body.get("reasoning_effort", ""))
+      turn_idx["n"] += 1
+      n = turn_idx["n"]
+      if n == 1:
+        # Phase 1 Intake
+        delta, finish = {"content": "Plan: write /app/output.txt"}, "stop"
+      elif n == 2:
+        # Phase 2 Solve turn 1: thinking-only length exhaustion (empty text, no tool calls!)
+        delta, finish = {"content": ""}, "length"
+      elif n == 3:
+        # Phase 2 Solve turn 2 (after effort stepdown high -> medium): tries to exit with 0 files written!
+        delta, finish = {"content": "I am done without writing files."}, "stop"
+      elif n == 4:
+        # Phase 2 Solve turn 3 (after Deliverable Guard blocked premature exit): writes deliverable!
+        delta = {
+            "tool_calls": [{
+                "index": 0,
+                "id": "call_fix",
+                "type": "function",
+                "function": {
+                    "name": "write_file",
+                    "arguments": json.dumps(
+                        {"path": "/app/output.txt", "content": "COMPLETE_V1"}
+                    ),
+                },
+            }]
+        }
+        finish = "tool_calls"
+      else:
+        delta, finish = {"content": "Delivered /app/output.txt successfully."}, "stop"
+
+      sse = (
+          f"data: {json.dumps({'choices': [{'delta': delta, 'finish_reason': finish}], 'usage': {'prompt_tokens': 100, 'completion_tokens': 20}})}\n\n"
+          "data: [DONE]\n\n"
+      )
+      return httpx.Response(
+          200, headers={"content-type": "text/event-stream"}, content=sse.encode()
+      )
+
+    session = FakeSession(
+        instruction="Design cooling water flush plan and write /app/output.txt " + ("details " * 40),
+        time_left_sec=3600.0,
+    )
+    llm = LLMClient(cfg, transport=httpx.MockTransport(handler))
+    orch = AegisOrchestrator(session, cfg, llm=llm)
+    # Also verify >2 MiB image pruning works cleanly on thinking-only recovery
+    test_msgs = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "task"},
+        {
+            "role": "user",
+            "_aegis_visual": True,
+            "content": [
+                {"type": "text", "text": "[Visual inspection: huge]"},
+                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{huge_b64}"}},
+            ],
+        },
+    ]
+    assert orch.context.total_image_b64_bytes(test_msgs) > 2 * 1024 * 1024
+    assert orch.context.enforce_image_byte_budget(test_msgs, max_b64_bytes=2 * 1024 * 1024) == 1
+    assert orch.context.total_image_b64_bytes(test_msgs) == 0
+
+    final = await orch.run()
+    await llm.aclose()
+
+    assert session.files.get("/app/output.txt") == b"COMPLETE_V1"
+    assert "Delivered /app/output.txt" in final
+    # Intake=medium, Solve turn 1=high (length exhaustion), Solve turn 2=medium (stepped down!),
+    # Solve turn 3=medium (deliverable guard), Solve turn 4=high (restored after successful tool call!)
+    assert seen_efforts == ["medium", "high", "medium", "medium", "high"]
 
   asyncio.run(_run())
 

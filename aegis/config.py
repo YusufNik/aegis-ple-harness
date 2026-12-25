@@ -368,7 +368,7 @@ class HarnessConfig:
       api_style = "openai"
 
     override = get("REASONING_EFFORT").strip().lower() or None
-    default_out = min(32_000, spec.max_output_tokens)
+    default_out = spec.max_output_tokens
     max_out = min(
         get_int("MAX_OUTPUT_TOKENS", default_out), spec.max_output_tokens
     )
@@ -401,10 +401,38 @@ class HarnessConfig:
 _PHASE_PREFERENCES: dict[str, tuple[str, ...]] = {
     "trivial": ("minimal", "low", "medium", "high"),
     "intake": ("medium", "low", "high"),
-    "solve": ("xhigh", "max", "high", "medium"),
+    "solve": ("high", "medium", "xhigh", "max"),
     "verify": ("xhigh", "max", "high", "medium"),
     "summarize": ("low", "medium", "minimal", "high"),
 }
+
+_EFFORT_DESCENDING: tuple[str, ...] = (
+    "max",
+    "xhigh",
+    "high",
+    "medium",
+    "low",
+    "minimal",
+)
+
+
+def step_down_effort(spec: ModelSpec, current: str | None) -> str | None:
+  """Returns the next lower supported effort level, or `None` if unavailable.
+
+  Returns `None` for models with `no_mid_convo_effort_change=True` (e.g., Vertex
+  Claude) or when already at the model's lowest supported effort level.
+  """
+  if not spec.effort_levels or spec.no_mid_convo_effort_change or not current:
+    return None
+  cur = current.strip().lower()
+  try:
+    idx = _EFFORT_DESCENDING.index(cur)
+  except ValueError:
+    return None
+  for lower in _EFFORT_DESCENDING[idx + 1 :]:
+    if lower in spec.effort_levels:
+      return lower
+  return None
 
 
 def select_effort(

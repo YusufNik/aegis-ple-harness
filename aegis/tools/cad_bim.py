@@ -55,6 +55,18 @@ _MEP_CLASSES = (
     "IfcCableFitting",
 )
 
+_TRAY_CLASSES = (
+    "IfcCableCarrierSegment",
+    "IfcCableCarrierFitting",
+)
+
+_PIPE_DUCT_CLASSES = (
+    "IfcPipeSegment",
+    "IfcPipeFitting",
+    "IfcDuctSegment",
+    "IfcDuctFitting",
+)
+
 _INSUNITS_MAP = {
     0: "Unitless",
     1: "Inches",
@@ -290,9 +302,15 @@ def _audit_ifc_sync(
     max_clash_reports: int,
     check_geometry: bool,
     geom_timeout_sec: float,
+    min_tray_clearance_mm: float,
+    min_clear_height_mm: float,
+    clear_height_floor_band_mm: float,
     cancel_event: threading.Event,
 ) -> dict[str, Any]:
     clash_tol_m = clash_tol_mm / 1000.0
+    min_tray_clearance_m = max(0.0, min_tray_clearance_mm) / 1000.0
+    min_clear_height_m = max(0.0, min_clear_height_mm) / 1000.0
+    floor_band_m = max(0.0, clear_height_floor_band_mm) / 1000.0
     model = ifcopenshell.open(local_path)
     schema = str(model.schema)
     try:
@@ -343,9 +361,24 @@ def _audit_ifc_sync(
             return {"cancelled": True}
         eid = el.id()
         container = ifcopenshell.util.element.get_container(el)
+        storey_name = ""
+        storey_elev_m = 0.0
         if container is not None:
             cname = f"{container.is_a()}:{getattr(container, 'Name', '') or container.GlobalId}"
             container_counts[cname] += 1
+            storey_name = str(getattr(container, "Name", None) or cname)
+            if container.is_a("IfcBuildingStorey"):
+                raw_elev = getattr(container, "Elevation", None)
+                if isinstance(raw_elev, (int, float)):
+                    storey_elev_m = float(raw_elev) * unit_scale
+                else:
+                    try:
+                        smat = ifcopenshell.util.placement.get_local_placement(
+                            getattr(container, "ObjectPlacement", None)
+                        )
+                        storey_elev_m = float(smat[2, 3]) * unit_scale
+                    except Exception:
+                        storey_elev_m = 0.0
         elif eid not in decomposed_children:
             total_orphan_count += 1
             if len(orphan_elements) < 50:
@@ -395,7 +428,11 @@ def _audit_ifc_sync(
             "class": el.is_a(),
             "name": str(getattr(el, "Name", None) or ""),
             "service": service_tag,
+            "storey": storey_name,
+            "storey_elev_m": storey_elev_m,
             "is_mep": any(el.is_a(cls) for cls in _MEP_CLASSES),
+            "is_tray": any(el.is_a(cls) for cls in _TRAY_CLASSES),
+            "is_pipe_or_duct": any(el.is_a(cls) for cls in _PIPE_DUCT_CLASSES),
         }
 
     formatted_psets = {
@@ -432,7 +469,11 @@ def _audit_ifc_sync(
                         "class": meta["class"],
                         "name": meta["name"],
                         "service": meta["service"],
+                        "storey": meta["storey"],
+                        "storey_elev_m": meta["storey_elev_m"],
                         "is_mep": meta["is_mep"],
+                        "is_tray": meta["is_tray"],
+                        "is_pipe_or_duct": meta["is_pipe_or_duct"],
                         "bbox": box,  # (x0, y0, z0, x1, y1, z1) in meters
                     }
                 )
@@ -462,13 +503,15 @@ def _audit_ifc_sync(
             if item["is_mep"]:
                 mep_elev_zones[zone] += 1
 
-    # 4. Sweep-and-prune 3D clash & same-service joint overlap detection
+    # 4. Sweep-and-prune 3D clash, same-service overlap & vertical tray-stack clearance
     excluded_pairs = _build_exclusion_pairs(model)
     sorted_boxes = sorted(aabbs, key=lambda item: item["bbox"][0])
     same_service_clashes: list[dict[str, Any]] = []
     cross_service_clashes: list[dict[str, Any]] = []
+    tray_clearance_violations: list[dict[str, Any]] = []
     total_same_service = 0
     total_cross_service = 0
+    total_tray_clearance_violations = 0
     mep_neighbor_count: Counter[int] = Counter()
     prox_tol_m = 0.05
 
@@ -496,13 +539,56 @@ def _audit_ifc_sync(
                     mep_neighbor_count[b["id"]] += 1
 
             ox = min(ax1, bx1) - max(ax0, bx0)
-            if ox <= clash_tol_m:
-                continue
             oy = min(ay1, by1) - max(ay0, by0)
-            if oy <= clash_tol_m:
-                continue
             oz = min(az1, bz1) - max(az0, bz0)
-            if oz <= clash_tol_m:
+
+            # Vertical stack clearance check: cable tray vs overlapping XY pipe/duct
+            if (
+                min_tray_clearance_m > 0.0
+                and ox > 0.0
+                and oy > 0.0
+                and oz <= clash_tol_m
+                and (
+                    (a["is_tray"] and b["is_pipe_or_duct"])
+                    or (b["is_tray"] and a["is_pipe_or_duct"])
+                )
+            ):
+                vz_gap = max(0.0, max(az0, bz0) - min(az1, bz1))
+                if vz_gap < min_tray_clearance_m:
+                    tray_el, other_el = (a, b) if a["is_tray"] else (b, a)
+                    tray_z_mid = 0.5 * (tray_el["bbox"][2] + tray_el["bbox"][5])
+                    other_z_mid = 0.5 * (other_el["bbox"][2] + other_el["bbox"][5])
+                    total_tray_clearance_violations += 1
+                    if len(tray_clearance_violations) < max_clash_reports:
+                        tray_clearance_violations.append(
+                            {
+                                "gap_mm": round(vz_gap * 1000.0, 2),
+                                "required_mm": round(min_tray_clearance_mm, 1),
+                                "shortfall_mm": round((min_tray_clearance_m - vz_gap) * 1000.0, 2),
+                                "relative_position": (
+                                    "other_below_tray" if other_z_mid < tray_z_mid else "other_above_tray"
+                                ),
+                                "xy_overlap_m2": round(ox * oy, 4),
+                                "tray": {
+                                    "id": tray_el["id"],
+                                    "global_id": tray_el["global_id"],
+                                    "class": tray_el["class"],
+                                    "name": tray_el["name"],
+                                    "service": tray_el["service"],
+                                    "z_range_m": [round(tray_el["bbox"][2], 4), round(tray_el["bbox"][5], 4)],
+                                },
+                                "other": {
+                                    "id": other_el["id"],
+                                    "global_id": other_el["global_id"],
+                                    "class": other_el["class"],
+                                    "name": other_el["name"],
+                                    "service": other_el["service"],
+                                    "z_range_m": [round(other_el["bbox"][2], 4), round(other_el["bbox"][5], 4)],
+                                },
+                            }
+                        )
+
+            if ox <= clash_tol_m or oy <= clash_tol_m or oz <= clash_tol_m:
                 continue
 
             xy_area = shapely_box(ax0, ay0, ax1, ay1).intersection(
@@ -559,6 +645,44 @@ def _audit_ifc_sync(
         if mep_neighbor_count[item["id"]] == 0
     ]
 
+    # 5b. Generalizable underside clear-height diagnostics per storey & class/service
+    min_underside_by_group: dict[str, dict[str, Any]] = {}
+    low_clear_height_elements: list[dict[str, Any]] = []
+    total_low_clear_height = 0
+    for item in mep_boxes:
+        rel_underside_m = item["bbox"][2] - item["storey_elev_m"]
+        grp_key = f"{item['class']}|{item['service']}"
+        cur = min_underside_by_group.get(grp_key)
+        if cur is None or rel_underside_m < cur["min_underside_m"]:
+            min_underside_by_group[grp_key] = {
+                "class": item["class"],
+                "service": item["service"],
+                "storey": item["storey"],
+                "min_underside_m": round(rel_underside_m, 4),
+                "min_underside_mm": round(rel_underside_m * 1000.0, 1),
+                "lowest_element": item["name"] or item["global_id"],
+                "count": (cur["count"] + 1) if cur else 1,
+            }
+        else:
+            cur["count"] += 1
+
+        if floor_band_m <= rel_underside_m < min_clear_height_m:
+            total_low_clear_height += 1
+            if len(low_clear_height_elements) < max_clash_reports:
+                low_clear_height_elements.append(
+                    {
+                        "id": item["id"],
+                        "global_id": item["global_id"],
+                        "class": item["class"],
+                        "name": item["name"],
+                        "service": item["service"],
+                        "storey": item["storey"],
+                        "underside_mm": round(rel_underside_m * 1000.0, 1),
+                        "required_mm": round(min_clear_height_mm, 1),
+                        "shortfall_mm": round((min_clear_height_m - rel_underside_m) * 1000.0, 1),
+                    }
+                )
+
     # 6. Health verdict
     missing_geom_count = max(0, len(physical_elements) - len(aabbs)) if check_geometry else 0
     issues: list[str] = []
@@ -571,6 +695,14 @@ def _audit_ifc_sync(
     if total_cross_service > 0:
         issues.append(
             f"{total_cross_service} cross-service 3D clash(es) exceeding {clash_tol_mm} mm"
+        )
+    if total_tray_clearance_violations > 0:
+        issues.append(
+            f"{total_tray_clearance_violations} cable-tray vs pipe/duct vertical stack clearance violation(s) (< {min_tray_clearance_mm:.0f} mm)"
+        )
+    if total_low_clear_height > 0:
+        issues.append(
+            f"{total_low_clear_height} MEP element(s) with underside between {clear_height_floor_band_mm:.0f} mm and {min_clear_height_mm:.0f} mm above storey base"
         )
     if total_orphan_count > 0:
         issues.append(
@@ -643,6 +775,18 @@ def _audit_ifc_sync(
             "same_service_joint_overlaps": same_service_clashes,
             "cross_service_clashes": cross_service_clashes,
         },
+        "clearance_audit": {
+            "min_tray_clearance_mm": min_tray_clearance_mm,
+            "tray_clearance_violation_count": total_tray_clearance_violations,
+            "tray_clearance_violations": tray_clearance_violations,
+            "clear_height_band_mm": [clear_height_floor_band_mm, min_clear_height_mm],
+            "low_clear_height_count": total_low_clear_height,
+            "low_clear_height_elements": low_clear_height_elements,
+            "min_underside_by_class_service": sorted(
+                min_underside_by_group.values(),
+                key=lambda x: x["min_underside_m"],
+            )[:40],
+        },
         "connectivity": {
             "ifc_ports": ports_count,
             "rel_connects_ports": port_rels,
@@ -665,6 +809,9 @@ async def handle_audit_ifc(args: dict[str, Any], ctx: ToolContext) -> ToolResult
     max_clash_reports = max(1, min(200, int(args.get("max_clash_reports", 50))))
     check_geometry = bool(args.get("check_geometry", True))
     geom_timeout_sec = max(2.0, min(60.0, float(args.get("geom_timeout_sec", 20.0))))
+    min_tray_clearance_mm = max(0.0, float(args.get("min_tray_clearance_mm", 300.0)))
+    min_clear_height_mm = max(0.0, float(args.get("min_clear_height_mm", 2600.0)))
+    clear_height_floor_band_mm = max(0.0, float(args.get("clear_height_floor_band_mm", 500.0)))
 
     cancel_event = threading.Event()
     async with staged_task_file(ctx, path, suffix=".ifc") as (local_path, resolved, size_bytes):
@@ -681,6 +828,9 @@ async def handle_audit_ifc(args: dict[str, Any], ctx: ToolContext) -> ToolResult
                 max_clash_reports=max_clash_reports,
                 check_geometry=check_geometry,
                 geom_timeout_sec=geom_timeout_sec,
+                min_tray_clearance_mm=min_tray_clearance_mm,
+                min_clear_height_mm=min_clear_height_mm,
+                clear_height_floor_band_mm=clear_height_floor_band_mm,
                 cancel_event=cancel_event,
             )
         except BaseException:
@@ -957,8 +1107,9 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "Deterministically audit an IFC BIM model (IFC4/IFC2X3): checks schema, entity "
                 "counts, Pset_* property sets (including Pset_DCM_*), spatial containment & "
                 "orphan elements, 3D bounding-box clash & same-service joint overlap detection "
-                "(default >2 mm tolerance), elevation zone breakdown (underfloor vs overhead), "
-                "and MEP connectivity."
+                "(default >2 mm tolerance), cable-tray vs pipe/duct vertical stack clearance "
+                "(default >=300 mm), low-underside clear-height headroom diagnostics "
+                "(default 500..2600 mm above storey base), elevation zones, and MEP connectivity."
             ),
             "parameters": {
                 "type": "object",
@@ -992,6 +1143,16 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                         "type": "boolean",
                         "description": "Run 3D geometry AABB extraction and clash checks (default true).",
                         "default": True,
+                    },
+                    "min_tray_clearance_mm": {
+                        "type": "number",
+                        "description": "Minimum vertical clearance (mm) between cable trays and overlapping XY pipes/ducts (default 300.0).",
+                        "default": 300.0,
+                    },
+                    "min_clear_height_mm": {
+                        "type": "number",
+                        "description": "Overhead underside clear-height threshold (mm) above storey base (default 2600.0).",
+                        "default": 2600.0,
                     },
                 },
                 "required": ["path"],

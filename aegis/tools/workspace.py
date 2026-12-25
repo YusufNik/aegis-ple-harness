@@ -33,9 +33,12 @@ MAX_WRITE_CHUNK_BYTES = 8 * 1024 * 1024
 _CHUNKED_READ_SIZE = 64 * 1024
 # Hard cap for serve-side staging of large task files (serve /tmp is 1 GiB)
 DEFAULT_MAX_FETCH_BYTES = 100 * 1024 * 1024
-# VLM image limits (strictly <= 4 MiB decoded per contract)
-MAX_VLM_IMAGE_BYTES = 3_500_000
-MAX_VLM_IMAGE_DIM = 2048
+# VLM image limits: compact full-sheet budget (1600px, <=900 KiB) prevents multi-MB
+# payloads from slowing LLM calls, while cropped zooms retain high-res 2048px PNG detail.
+MAX_VLM_IMAGE_BYTES = 900 * 1024
+MAX_VLM_CROP_BYTES = 1_500_000
+MAX_VLM_IMAGE_DIM = 1600
+MAX_VLM_CROP_DIM = 2048
 
 _IMAGE_SIGNATURES: list[tuple[bytes, str]] = [
     (b"\x89PNG\r\n\x1a\n", "image/png"),
@@ -123,14 +126,21 @@ def encode_image_for_vlm(
     img_bytes: bytes,
     *,
     label: str = "",
-    max_dim: int = MAX_VLM_IMAGE_DIM,
-    max_bytes: int = MAX_VLM_IMAGE_BYTES,
+    max_dim: int | None = None,
+    max_bytes: int | None = None,
     crop: tuple[float, float, float, float] | None = None,
+    preserve_crop_detail: bool = False,
 ) -> tuple[ImageBlock, dict[str, Any]]:
     """Decode, optionally crop, downscale if large, and encode an image for VLM input.
 
-    Guarantees decoded image bytes stay <= ``max_bytes`` (default 3.5 MiB < 4 MiB cap).
+    Defaults to compact 1600px / <=900 KiB (converting large opaque PNGs to crisp JPEG q=88)
+    for full sheets, while preserving high-res 2048px PNG when ``crop`` or
+    ``preserve_crop_detail=True`` is specified. Always stays strictly <= 4 MiB decoded.
     """
+    is_crop_mode = (crop is not None) or preserve_crop_detail
+    eff_max_dim = max_dim if max_dim is not None else (MAX_VLM_CROP_DIM if is_crop_mode else MAX_VLM_IMAGE_DIM)
+    eff_max_bytes = max_bytes if max_bytes is not None else (MAX_VLM_CROP_BYTES if is_crop_mode else MAX_VLM_IMAGE_BYTES)
+
     orig_mime = detect_image_mime(img_bytes)
     with Image.open(io.BytesIO(img_bytes)) as im_raw:
         orig_w, orig_h = im_raw.size
@@ -150,26 +160,25 @@ def encode_image_for_vlm(
 
     cur_w, cur_h = im.size
     resized = False
-    if max(cur_w, cur_h) > max_dim:
+    if max(cur_w, cur_h) > eff_max_dim:
         # Convert 1-bit/paletted/exotic modes BEFORE LANCZOS downscaling so thin CAD lines
         # on 1-bit scans anti-alias properly instead of vanishing.
         if im.mode == "1":
             im = im.convert("L")
         elif im.mode not in ("RGB", "RGBA", "L", "LA"):
             im = im.convert("RGBA" if "transparency" in im.info else "RGB")
-        scale = max_dim / float(max(cur_w, cur_h))
+        scale = eff_max_dim / float(max(cur_w, cur_h))
         new_size = (max(1, int(round(cur_w * scale))), max(1, int(round(cur_h * scale))))
         im = im.resize(new_size, Image.Resampling.LANCZOS)
         cur_w, cur_h = im.size
         resized = True
 
-    # Fast path: no crop, no resize, already non-GIF supported format and within byte limit
-    # (convert GIF -> PNG so VLMs always receive a crisp static frame).
+    # Fast path: no crop, no resize, already non-GIF supported format and within byte budget
     if (
         crop is None
         and not resized
         and orig_mime in ("image/png", "image/jpeg", "image/webp")
-        and len(img_bytes) <= max_bytes
+        and len(img_bytes) <= eff_max_bytes
     ):
         out_bytes = img_bytes
         out_mime = orig_mime
@@ -181,20 +190,25 @@ def encode_image_for_vlm(
         out_bytes = buf.getvalue()
         out_mime = "image/png"
 
-        # If PNG exceeds max_bytes, convert to high-quality JPEG and/or step down resolution
-        if len(out_bytes) > max_bytes:
-            rgb_im = im.convert("RGB")
-            for quality in (90, 82, 72):
+        # If PNG exceeds eff_max_bytes, flatten alpha onto white & convert to crisp JPEG q=88
+        if len(out_bytes) > eff_max_bytes:
+            if im.mode in ("RGBA", "LA"):
+                bg = Image.new("RGB", im.size, (255, 255, 255))
+                bg.paste(im, mask=im.split()[-1])
+                rgb_im = bg
+            else:
+                rgb_im = im.convert("RGB")
+            for quality in (88, 80, 72):
                 jbuf = io.BytesIO()
                 rgb_im.save(jbuf, format="JPEG", quality=quality, optimize=True)
-                if len(jbuf.getvalue()) <= max_bytes:
+                if len(jbuf.getvalue()) <= eff_max_bytes:
                     out_bytes = jbuf.getvalue()
                     out_mime = "image/jpeg"
                     break
             else:
-                # Progressive downscale fallback until strictly under max_bytes
+                # Progressive downscale fallback until strictly under eff_max_bytes
                 work_im = rgb_im
-                while len(out_bytes) > max_bytes and max(work_im.size) > 512:
+                while len(out_bytes) > eff_max_bytes and max(work_im.size) > 512:
                     work_im = work_im.resize(
                         (max(1, int(work_im.width * 0.75)), max(1, int(work_im.height * 0.75))),
                         Image.Resampling.LANCZOS,

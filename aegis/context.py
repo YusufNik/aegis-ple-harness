@@ -157,13 +157,17 @@ class ContextManager:
         total += len(str(img.get("data_b64") or ""))
     return total
 
+  def total_image_b64_bytes(self, messages: list[dict[str, Any]]) -> int:
+    """Returns total base64 image payload size in bytes across `messages`."""
+    return sum(self._message_image_b64_bytes(m) for m in messages)
+
   def enforce_image_byte_budget(
       self,
       messages: list[dict[str, Any]],
       max_b64_bytes: int = MAX_TOTAL_IMAGE_B64_BYTES,
   ) -> int:
     """Prunes oldest base64 images when total image payload exceeds `max_b64_bytes`."""
-    total = sum(self._message_image_b64_bytes(m) for m in messages)
+    total = self.total_image_b64_bytes(messages)
     if total <= max_b64_bytes:
       return 0
     unread = self.unread_indices(messages)

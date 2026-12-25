@@ -1115,3 +1115,125 @@ def test_cross_provider_regressions(env: Any) -> None:
     assert res_gif.images[0].mime_type == "image/png"
 
     assert list(scratch.iterdir()) == []
+
+
+# ---------------------------------------------------------------------------
+# 7. AEGIS-PLE v2.0 regression tests (#50): MEP clearance/headroom & VLM budget
+# ---------------------------------------------------------------------------
+
+
+def test_v2_mep_clearance_and_compact_vlm_budget(env: Any) -> None:
+    _, ctx, workdir, scratch = env
+
+    # 1. IFC4 vertical tray-stack clearance (<300mm) + low underside clear-height (500..2600mm)
+    ifc_clr = workdir / "mep_clearance.ifc"
+    m = ifcopenshell.api.run("project.create_file", version="IFC4")
+    proj = ifcopenshell.api.run("root.create_entity", m, ifc_class="IfcProject", name="Hall")
+    ifcopenshell.api.run("unit.assign_unit", m, length={"is_metric": True, "raw": "METERS"})
+    mctx = ifcopenshell.api.run("context.add_context", m, context_type="Model")
+    bctx = ifcopenshell.api.run(
+        "context.add_context",
+        m,
+        context_type="Model",
+        context_identifier="Body",
+        target_view="MODEL_VIEW",
+        parent=mctx,
+    )
+    site = ifcopenshell.api.run("root.create_entity", m, ifc_class="IfcSite", name="S")
+    bldg = ifcopenshell.api.run("root.create_entity", m, ifc_class="IfcBuilding", name="B")
+    st = ifcopenshell.api.run("root.create_entity", m, ifc_class="IfcBuildingStorey", name="L1")
+    st.Elevation = 0.0
+    ifcopenshell.api.run("aggregate.assign_object", m, relating_object=proj, products=[site])
+    ifcopenshell.api.run("aggregate.assign_object", m, relating_object=site, products=[bldg])
+    ifcopenshell.api.run("aggregate.assign_object", m, relating_object=bldg, products=[st])
+
+    # Cable tray at Z=[-0.30, -0.20] and CHW pipe directly beneath at Z=[-0.52, -0.416] -> 116mm gap (<300mm!)
+    _add_box_product(
+        m,
+        ifc_class="IfcCableCarrierSegment",
+        name="CT-1",
+        origin=(0.0, 0.0, -0.30),
+        size=(3.0, 0.4, 0.10),
+        storey=st,
+        body_ctx=bctx,
+        pset_name="Pset_DCM_Routing",
+        pset_props={"Service": "DATA_TRAY"},
+    )
+    _add_box_product(
+        m,
+        ifc_class="IfcPipeSegment",
+        name="CHW-1",
+        origin=(0.5, 0.0, -0.52),
+        size=(2.0, 0.2, 0.104),
+        storey=st,
+        body_ctx=bctx,
+        pset_name="Pset_DCM_Routing",
+        pset_props={"Service": "CHW"},
+    )
+    # Sprinkler head with underside at 1.89 m above storey base (500..2600mm low clear-height band!)
+    _add_box_product(
+        m,
+        ifc_class="IfcFlowTerminal",
+        name="SPR-A01",
+        origin=(5.0, 5.0, 1.89),
+        size=(0.1, 0.1, 0.1),
+        storey=st,
+        body_ctx=bctx,
+        pset_name="Pset_DCM_Routing",
+        pset_props={"Service": "FIRE_SPRINKLER"},
+    )
+    # Compliant overhead duct at 3.10 m (should NOT trigger clear-height warning)
+    _add_box_product(
+        m,
+        ifc_class="IfcDuctSegment",
+        name="SA-DUCT-1",
+        origin=(8.0, 8.0, 3.10),
+        size=(2.0, 0.5, 0.3),
+        storey=st,
+        body_ctx=bctx,
+        pset_name="Pset_DCM_Routing",
+        pset_props={"Service": "SUPPLY_AIR"},
+    )
+    m.write(str(ifc_clr))
+
+    res_clr = asyncio.run(execute_tool("audit_ifc", {"path": "mep_clearance.ifc"}, ctx))
+    assert not res_clr.is_error
+    cdata = json.loads(res_clr.text)
+    assert cdata["clashes"]["total_clashes"] == 0
+    assert cdata["status"] == "warn"
+    ca = cdata["clearance_audit"]
+    assert ca["tray_clearance_violation_count"] == 1
+    assert ca["tray_clearance_violations"][0]["gap_mm"] == pytest.approx(116.0, abs=1.0)
+    assert ca["tray_clearance_violations"][0]["relative_position"] == "other_below_tray"
+    assert ca["low_clear_height_count"] == 1
+    assert ca["low_clear_height_elements"][0]["name"] == "SPR-A01"
+    assert ca["low_clear_height_elements"][0]["underside_mm"] == pytest.approx(1890.0, abs=1.0)
+
+    # 2. Compact VLM image budget: full sheet <=1600px & <=900 KiB (auto JPEG q=88 if large noisy PNG),
+    #    while cropped zoom preserves high-res <=2048px PNG detail!
+    rng = os.urandom(1800 * 1400 * 3)
+    noisy = Image.frombytes("RGB", (1800, 1400), rng)
+    noisy_path = workdir / "dense_sheet.png"
+    noisy.save(noisy_path, format="PNG")
+    assert noisy_path.stat().st_size > 1_500_000
+
+    # Full sheet read -> capped to <=1600px and <=900 KiB (JPEG)
+    res_full = asyncio.run(execute_tool("read_file", {"path": "dense_sheet.png"}, ctx))
+    assert not res_full.is_error and len(res_full.images) == 1
+    assert max(res_full.metadata["width"], res_full.metadata["height"]) <= 1600
+    assert res_full.metadata["bytes"] <= 900 * 1024
+    assert res_full.images[0].mime_type == "image/jpeg"
+
+    # Cropped read of a clean drawing region -> preserves crisp PNG up to 2048px
+    clean_sheet = Image.new("RGB", (3000, 2000), color=(255, 255, 255))
+    clean_path = workdir / "clean_cad.png"
+    clean_sheet.save(clean_path, format="PNG")
+    res_crop = asyncio.run(
+        execute_tool("read_file", {"path": "clean_cad.png", "crop": [0.0, 0.0, 0.7, 0.7]}, ctx)
+    )
+    assert not res_crop.is_error and len(res_crop.images) == 1
+    # 0.7 * 3000 = 2100 -> downscaled to 2048 (crop max), NOT 1600!
+    assert res_crop.metadata["width"] == 2048
+    assert res_crop.images[0].mime_type == "image/png"
+
+    assert list(scratch.iterdir()) == []

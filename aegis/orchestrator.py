@@ -12,6 +12,7 @@ from aegis.config import (
     HarnessConfig,
     TokenTelemetry,
     select_effort,
+    step_down_effort,
 )
 from aegis.context import ConstraintLedger, ContextManager
 from aegis.llm_client import (
@@ -24,7 +25,7 @@ from aegis.llm_client import (
     parse_tool_arguments,
     visible_text,
 )
-from aegis.mcp_client import MCPManager
+from aegis.mcp_client import MCPManager, is_mutating_tool_name
 from aegis.tools import (
     ImageBlock,
     ToolContext,
@@ -35,11 +36,16 @@ from aegis.tools import (
 import taskbridge
 
 MAX_CONSECUTIVE_EMPTY = 2
+MAX_LENGTH_STEPDOWNS = 3
+MAX_DELIVERABLE_GUARD_RETRIES = 2
 MAX_INTAKE_TURNS = 14
-MAX_VERIFIER_TURNS = 16
+MAX_VERIFIER_TURNS = 10
 MIN_VERIFIER_TIME_SEC = 180.0
 MIN_VERIFIER_SHARE = 0.15
-EARLY_CHECKPOINT_ELAPSED_SHARE = 0.42
+EARLY_CHECKPOINT_ELAPSED_SHARE = 0.25
+EARLY_CHECKPOINT_MAX_ELAPSED_SEC = 35 * 60.0
+EARLY_CHECKPOINT_TURN = 40
+THINKING_RECOVERY_IMAGE_CAP_BYTES = 2 * 1024 * 1024  # 2 MiB
 SUBSTANTIAL_SUMMARY_CHARS = 200
 
 COMPLEX_TASK_KEYWORDS_RE = re.compile(
@@ -131,6 +137,23 @@ def _compute_finish_margin(total_sec: float | None, configured: float) -> float:
   return min(configured, max(10.0, total_sec / 4.0))
 
 
+def _append_user_message(messages: list[dict[str, Any]], text: str) -> None:
+  """Appends a user text prompt, merging into a trailing `user` message if present."""
+  if messages and messages[-1].get("role") == "user":
+    prev = messages[-1].get("content")
+    if isinstance(prev, str):
+      messages[-1] = {**messages[-1], "content": f"{prev}\n\n{text}"}
+    elif isinstance(prev, list):
+      messages[-1] = {
+          **messages[-1],
+          "content": [*prev, {"type": "text", "text": text}],
+      }
+    else:
+      messages[-1] = {**messages[-1], "content": text}
+  else:
+    messages.append({"role": "user", "content": text})
+
+
 @dataclasses.dataclass
 class ConversationResult:
   text: str
@@ -186,7 +209,7 @@ class AegisOrchestrator:
       return ""
     return f"\n### Live Application MCP Tools\n{self.mcp._prompt_section}\n"  # pylint: disable=protected-access
 
-  async def _inventory_workspace(self) -> tuple[str, int]:
+  async def _inventory_workspace(self) -> tuple[str, int, set[str]]:
     """Runs fast initial `list_files` over WS so the agent sees workspace layout immediately."""
     ctx = ToolContext(
         session=self.session,
@@ -197,13 +220,28 @@ class AegisOrchestrator:
     try:
       res = await execute_tool("list_files", {}, ctx)
       if res.is_error or not res.text:
-        return "", 0
-      lines = [ln for ln in res.text.splitlines() if ln.strip()]
-      return res.text[:6000], len(lines)
+        return "", 0, set()
+      lines = [ln.strip() for ln in res.text.splitlines() if ln.strip()]
+      return res.text[:6000], len(lines), set(lines)
     except (taskbridge.Cancelled, asyncio.CancelledError):
       raise
     except Exception:  # pylint: disable=broad-exception-caught
-      return "", 0
+      return "", 0, set()
+
+  def _should_trigger_checkpoint(
+      self, turns: int, left: float | None
+  ) -> bool:
+    """True when wall-clock (`min(35m, 25% total)`) OR turn 40 is reached."""
+    if turns >= EARLY_CHECKPOINT_TURN:
+      return True
+    if left is not None and self.total_time is not None and self.total_time >= 600.0:
+      elapsed = self.total_time - left
+      threshold_sec = min(
+          EARLY_CHECKPOINT_MAX_ELAPSED_SEC,
+          self.total_time * EARLY_CHECKPOINT_ELAPSED_SHARE,
+      )
+      return elapsed >= threshold_sec
+    return False
 
   async def _dispatch_tool(
       self,
@@ -252,12 +290,19 @@ class AegisOrchestrator:
       max_turns: int | None = None,
       update_final: bool = False,
       enable_checkpoint_nudge: bool = False,
+      require_deliverable: bool = False,
+      initial_files: set[str] | None = None,
   ) -> ConversationResult:
-    """Runs a streaming tool-calling conversation loop with compaction & deadline guards."""
+    """Runs a streaming tool-calling conversation loop with compaction, length recovery & guards."""
     nudges = 0
     head = ""
     turns = 0
     checkpoint_sent = False
+    current_effort = effort
+    length_stepdowns = 0
+    wrote_deliverable = False
+    deliverable_guard_retries = 0
+    baseline_files = set(initial_files or ())
 
     # Keep summarize effort constant for Claude if needed
     summary_effort = (
@@ -291,7 +336,7 @@ class AegisOrchestrator:
             messages=messages,
             tools=tools,
             phase=phase,
-            effort=effort,
+            effort=current_effort,
             reason="Time budget for this phase is up.",
             update_final=update_final,
         )
@@ -302,38 +347,30 @@ class AegisOrchestrator:
             messages=messages,
             tools=tools,
             phase=phase,
-            effort=effort,
+            effort=current_effort,
             reason=f"Step limit ({max_turns}) reached for {phase}.",
             update_final=update_final,
         )
         return ConversationResult(text=text, turns=turns, hit_deadline=False)
 
-      # Check early-checkpoint elapsed threshold at turn boundaries too
+      # Check wall-clock + turn-based early checkpoint at turn boundaries too
       if (
           enable_checkpoint_nudge
           and not checkpoint_sent
-          and left is not None
-          and self.total_time is not None
-          and self.total_time >= 600.0
-          and (self.total_time - left) / self.total_time
-          >= EARLY_CHECKPOINT_ELAPSED_SHARE
+          and self._should_trigger_checkpoint(turns, left)
       ):
         checkpoint_sent = True
         nudge_txt = (
-            "[EARLY CHECKPOINT (~45% budget elapsed): Write and validate a "
-            "complete, valid v1 of EVERY required deliverable (files, ZIP, "
-            "scripts, live-app updates) NOW before further optimization!]"
+            "[EARLY CHECKPOINT: Write and validate a complete, valid v1 of "
+            "EVERY required deliverable (files, ZIP, scripts, live-app "
+            "updates) NOW before further optimization!]"
         )
         if messages and messages[-1].get("role") == "tool" and isinstance(
             messages[-1].get("content"), str
         ):
           messages[-1]["content"] += f"\n{nudge_txt}"
-        elif messages and messages[-1].get("role") == "user" and isinstance(
-            messages[-1].get("content"), str
-        ):
-          messages[-1]["content"] += f"\n\n{nudge_txt}"
         else:
-          messages.append({"role": "user", "content": nudge_txt})
+          _append_user_message(messages, nudge_txt)
 
       # Enforce total base64 image byte cap before every request
       self.context.enforce_image_byte_budget(messages)
@@ -344,7 +381,7 @@ class AegisOrchestrator:
             tools=tools,
             session=self.session,
             phase=phase,
-            effort=effort,
+            effort=current_effort,
             tool_choice="auto",
             reserve=stop_at_remaining,
             head=head if update_final else None,
@@ -357,7 +394,7 @@ class AegisOrchestrator:
             messages=messages,
             tools=tools,
             phase=phase,
-            effort=effort,
+            effort=current_effort,
             reason="Time is almost up.",
             update_final=update_final,
         )
@@ -370,8 +407,6 @@ class AegisOrchestrator:
 
       combined_text = visible_text(head + reply.text)
       if update_final and combined_text:
-        # Never let short mid-turn narration ("Let me check...") clobber an
-        # existing substantial final summary; always update on no-tool turns.
         if (
             not reply.calls
             or len(self.session.final_message) < SUBSTANTIAL_SUMMARY_CHARS
@@ -379,36 +414,115 @@ class AegisOrchestrator:
           self.session.final_message = combined_text
 
       if not reply.calls:
+        # Case 1: Visible text cut off at output token limit -> continue cleanly
         if visible_text(reply.text) and reply.finish == "length":
           nudges = 0
+          length_stepdowns = 0
           head = head + reply.text
-          messages.append({
-              "role": "user",
-              "content": (
-                  f"Your reply was cut off at the {self.llm.max_output}-token "
-                  "output limit. Continue where it stopped; write large "
-                  "outputs to files with `write_file` instead of inline text."
-              ),
-          })
-          continue
-        if combined_text or nudges >= MAX_CONSECUTIVE_EMPTY:
-          return ConversationResult(
-              text=combined_text
-              or (self.session.final_message if update_final else ""),
-              turns=turns,
+          _append_user_message(
+              messages,
+              f"Your reply was cut off at the {self.llm.max_output}-token "
+              "output limit. Continue where it stopped; write large "
+              "outputs to files with `write_file` instead of inline text.",
           )
-        nudges += 1
-        messages.append({
-            "role": "user",
-            "content": (
-                "Continue the task; when finished, provide your complete "
-                "engineering summary of deliverables and verified results."
-            ),
-        })
-        continue
+          continue
 
+        # Case 2: Thinking-only exhaustion (finish == "length" & NO visible text / tool calls!)
+        # Step down reasoning_effort and prune heavy images BEFORE counting toward fatal abort.
+        if not combined_text and reply.finish == "length":
+          if (
+              self.context.total_image_b64_bytes(messages)
+              > THINKING_RECOVERY_IMAGE_CAP_BYTES
+          ):
+            pruned = self.context.enforce_image_byte_budget(
+                messages, max_b64_bytes=THINKING_RECOVERY_IMAGE_CAP_BYTES
+            )
+            if pruned:
+              await self.session.log(
+                  f"aegis[{phase}]: pruned {pruned} image(s) to <=2 MiB after"
+                  " thinking-only length exhaustion"
+              )
+
+          next_eff = step_down_effort(self.cfg.spec, current_effort)
+          if next_eff is not None and length_stepdowns < MAX_LENGTH_STEPDOWNS:
+            current_effort = next_eff
+            length_stepdowns += 1
+            await self.session.log(
+                f"aegis[{phase}]: thinking-only length exhaustion; stepping"
+                f" down effort -> {current_effort} (stepdown"
+                f" {length_stepdowns}/{MAX_LENGTH_STEPDOWNS})"
+            )
+            _append_user_message(
+                messages,
+                "Your previous turn exhausted the output token limit inside "
+                "internal reasoning before emitting any tool call or text. "
+                "Keep internal reasoning brief and immediately emit a single "
+                "concrete tool call (or compact code/deliverable step) right now.",
+            )
+            continue
+
+          # Already at lowest effort (or Claude): allow bounded retries before aborting
+          if nudges < MAX_CONSECUTIVE_EMPTY:
+            nudges += 1
+            _append_user_message(
+                messages,
+                "Your previous turn hit the output token limit with no visible "
+                "output. Keep reasoning minimal and immediately call one "
+                "concrete tool or output your concise summary now.",
+            )
+            continue
+
+        # Case 3: Non-length empty reply
+        if not combined_text and nudges < MAX_CONSECUTIVE_EMPTY:
+          nudges += 1
+          _append_user_message(
+              messages,
+              "Continue the task; emit a concrete tool call or, if finished, "
+              "provide your complete engineering summary of deliverables and "
+              "verified results.",
+          )
+          continue
+
+        # Case 4: Deliverable-presence guard before exiting Phase-2 Solve!
+        if (
+            require_deliverable
+            and not wrote_deliverable
+            and deliverable_guard_retries < MAX_DELIVERABLE_GUARD_RETRIES
+        ):
+          left = self.session.time_left()
+          if left is None or left > stop_at_remaining + 180.0:
+            # Verify on disk whether any new files appeared (e.g., via bash)
+            _, _, cur_files = await self._inventory_workspace()
+            if cur_files - baseline_files:
+              wrote_deliverable = True
+            else:
+              deliverable_guard_retries += 1
+              nudges = 0
+              await self.session.log(
+                  f"aegis[{phase}]: deliverable guard blocked premature exit"
+                  f" (0 files written, retry"
+                  f" {deliverable_guard_retries}/{MAX_DELIVERABLE_GUARD_RETRIES})"
+              )
+              _append_user_message(
+                  messages,
+                  "[DELIVERABLE GUARD] No deliverable files or live-app "
+                  "updates have been written yet, and ample time remains. "
+                  "Do NOT stop — immediately create and validate a complete "
+                  "v1 of the required deliverables now!",
+              )
+              continue
+
+        return ConversationResult(
+            text=combined_text
+            or (self.session.final_message if update_final else ""),
+            turns=turns,
+        )
+
+      # Successful tool-calling turn: restore nominal phase effort & reset recovery counters
       nudges = 0
       head = ""
+      length_stepdowns = 0
+      current_effort = effort
 
       # Execute tool calls from this turn (cap bash timeouts to phase boundary!)
       call_results: list[tuple[str, Any]] = []
@@ -434,9 +548,22 @@ class AegisOrchestrator:
             read_only=read_only,
             phase_finish_margin=stop_at_remaining,
         )
+        if not res.is_error:
+          cname = call["name"]
+          if cname in ("write_file", "edit_file") or (
+              self.mcp.is_mcp_tool(cname)
+              and (
+                  is_mutating_tool_name(cname)
+                  or (
+                      cname == "mcp_call"
+                      and is_mutating_tool_name(str(args.get("name") or ""))
+                  )
+              )
+          ):
+            wrote_deliverable = True
         call_results.append((call["id"], res))
 
-      # Time & early-checkpoint footer
+      # Time & wall-clock/turn early-checkpoint footer
       footer_parts: list[str] = []
       left = self.session.time_left()
       if left is not None:
@@ -445,20 +572,17 @@ class AegisOrchestrator:
             f"[Time: {int(left // 60)}m total left, {int(phase_left // 60)}m"
             f" left in {phase}]"
         )
-        if (
-            enable_checkpoint_nudge
-            and not checkpoint_sent
-            and self.total_time is not None
-            and self.total_time >= 600.0
-            and (self.total_time - left) / self.total_time
-            >= EARLY_CHECKPOINT_ELAPSED_SHARE
-        ):
-          checkpoint_sent = True
-          footer_parts.append(
-              "[EARLY CHECKPOINT (~45% budget elapsed): Write and validate a "
-              "complete, valid v1 of EVERY required deliverable (files, ZIP, "
-              "scripts, live-app updates) NOW before further optimization!]"
-          )
+      if (
+          enable_checkpoint_nudge
+          and not checkpoint_sent
+          and self._should_trigger_checkpoint(turns, left)
+      ):
+        checkpoint_sent = True
+        footer_parts.append(
+            "[EARLY CHECKPOINT: Write and validate a complete, valid v1 of "
+            "EVERY required deliverable (files, ZIP, scripts, live-app "
+            "updates) NOW before further optimization!]"
+        )
 
       append_tool_results(
           messages,
@@ -585,7 +709,7 @@ class AegisOrchestrator:
   async def _run_workflow(self) -> str:
     # Step 0: Connect MCP servers + fast workspace inventory
     await self.mcp.connect_all()
-    inv_text, file_count = await self._inventory_workspace()
+    inv_text, file_count, initial_files = await self._inventory_workspace()
     trivial = is_trivial_task(self.session.instruction, file_count)
 
     await self.session.log(
@@ -730,6 +854,8 @@ class AegisOrchestrator:
         stop_at_remaining=verifier_reserve,
         update_final=True,
         enable_checkpoint_nudge=True,
+        require_deliverable=True,
+        initial_files=initial_files,
     )
     summary = worker_res.text or self.session.final_message
 
