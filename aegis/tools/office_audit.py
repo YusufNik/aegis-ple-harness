@@ -58,7 +58,54 @@ _EXCEL_ERRORS = frozenset(
     }
 )
 _PLACEHOLDER_RE = re.compile(r"\b(TBD|TODO|FIXME|XXX)\b|\[INSERT\b", re.IGNORECASE)
+_REGISTER_NAME_RE = re.compile(r"register|constraint|requirement|compliance", re.IGNORECASE)
+_CLAUSE_OR_DATE_RE = re.compile(
+    r"\b\d{4}-\d{2}-\d{2}\b"
+    r"|\b(?:clause|section|table|fig(?:ure)?|spec|item|ref|sec)\.?\s*\d+(?:\.\d+)*\b"
+    r"|\b\d+\.\d+\.\d+(?:\.\d+)*\b",
+    re.IGNORECASE,
+)
+_LIMIT_CONTEXT_RE = re.compile(
+    r"<=|>=|≤|≥|\b(?:max(?:imum)?|min(?:imum)?|at\s+most|at\s+least|not\s+to\s+exceed|"
+    r"limit(?:ed)?|ft|in|inch(?:es)?|psf|plf|klf|kip|kips|ksi|psi|mm|cm|m|kw|kva|"
+    r"gpm|cfm|amp|amps|deg|zones?|patterns?|gages?|gauges?|rectangles?|circuits?|"
+    r"steps?|rows?|panels?|bays?|sheets?|members?|runs?|segments?|units?|items?|"
+    r"levels?|floors?)\b|%",
+    re.IGNORECASE,
+)
+_THOUSANDS_COMMA_RE = re.compile(r"(?<=\d),(?=\d{3}(?!\d))")
+_NUMERIC_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_.-])\d+(?:\.\d+)?(?![A-Za-z0-9_.-])")
+_PACKED_ROW_ADVICE = (
+    "Split packed multi-limit register rows into one atomic numeric constraint per row "
+    "to avoid automated contradiction/recall failures."
+)
 _MAX_ZIP_EXTRACT_BYTES = 100 * 1024 * 1024
+
+
+def _detect_packed_multi_limit(text: Any) -> list[str]:
+    """Return distinct numeric limit tokens if a register cell packs >= 3 distinct limits."""
+    if not isinstance(text, str):
+        return []
+    s = text.strip()
+    if len(s) < 12 or s.startswith("="):
+        return []
+    cleaned = _CLAUSE_OR_DATE_RE.sub(" ", s)
+    cleaned = _THOUSANDS_COMMA_RE.sub("", cleaned)
+    if not _LIMIT_CONTEXT_RE.search(cleaned):
+        return []
+    # Preserve order while deduplicating numeric values (e.g., "2", "3", "12", "14")
+    seen: list[str] = []
+    for m in _NUMERIC_TOKEN_RE.finditer(cleaned):
+        tok = m.group(0)
+        if tok not in seen:
+            seen.append(tok)
+    if len(seen) < 3:
+        return []
+    # Require either >=2 limit/unit/count keywords OR list separators with limit context
+    kw_hits = _LIMIT_CONTEXT_RE.findall(cleaned)
+    if len(kw_hits) >= 2 or ("," in cleaned or ";" in cleaned or "/" in cleaned):
+        return seen
+    return []
 
 
 # ---------------------------------------------------------------------------
@@ -96,6 +143,7 @@ def _summarize_xlsx_file(
     max_preview_rows: int = 25,
     max_preview_cols: int = 15,
     include_preview: bool = True,
+    source_name: str = "",
 ) -> dict[str, Any]:
     wb_formula = openpyxl.load_workbook(local_path, data_only=False, read_only=False)
     wb_values = openpyxl.load_workbook(local_path, data_only=True, read_only=False)
@@ -109,16 +157,19 @@ def _summarize_xlsx_file(
         else:
             target_sheets = all_sheet_names
 
+        file_is_register = bool(_REGISTER_NAME_RE.search(source_name or local_path))
         sheets_out: list[dict[str, Any]] = []
         total_errors = 0
         total_formulas = 0
         total_uncached_formulas = 0
+        total_packed_rows = 0
 
         for sname in target_sheets:
             ws_f = wb_formula[sname]
             ws_v = wb_values[sname]
             max_row = ws_f.max_row or 0
             max_col = ws_f.max_column or 0
+            check_atomic_rows = file_is_register or bool(_REGISTER_NAME_RE.search(sname))
 
             non_empty = 0
             formula_count = 0
@@ -126,6 +177,8 @@ def _summarize_xlsx_file(
             hardcoded_str = 0
             uncached_formulas: list[str] = []
             excel_errors: list[dict[str, Any]] = []
+            packed_rows: list[dict[str, Any]] = []
+            packed_row_nums: set[int] = set()
 
             # Iterate ONLY populated cells (ws._cells) to avoid materializing millions
             # of empty cells on sparse workbooks with distant formatting rows.
@@ -153,6 +206,21 @@ def _summarize_xlsx_file(
                 elif isinstance(fval, str):
                     hardcoded_str += 1
 
+                if check_atomic_rows and r > 1 and r not in packed_row_nums:
+                    cand = vval if isinstance(vval, str) else (fval if isinstance(fval, str) else None)
+                    packed_nums = _detect_packed_multi_limit(cand)
+                    if packed_nums:
+                        packed_row_nums.add(r)
+                        if len(packed_rows) < 25:
+                            packed_rows.append(
+                                {
+                                    "cell": f"{sname}!{coord}",
+                                    "row": r,
+                                    "distinct_limits": packed_nums[:10],
+                                    "excerpt": str(cand).strip()[:160],
+                                }
+                            )
+
                 # Check BOTH cached value and raw formula/string cell for Excel error tokens
                 v_tok = vval.strip().upper() if isinstance(vval, str) else ""
                 f_tok = fval.strip().upper() if isinstance(fval, str) else ""
@@ -179,6 +247,7 @@ def _summarize_xlsx_file(
             total_errors += len(excel_errors)
             total_formulas += formula_count
             total_uncached_formulas += len(uncached_formulas)
+            total_packed_rows += len(packed_row_nums)
 
             sheet_entry: dict[str, Any] = {
                 "name": sname,
@@ -193,6 +262,10 @@ def _summarize_xlsx_file(
                 "excel_error_count": len(excel_errors),
                 "excel_errors": excel_errors[:50],
             }
+            if check_atomic_rows:
+                sheet_entry["packed_multi_limit_row_count"] = len(packed_row_nums)
+                if packed_rows:
+                    sheet_entry["packed_multi_limit_rows"] = packed_rows
 
             if include_preview and populated_coords:
                 preview_rows: list[list[Any]] = []
@@ -220,16 +293,24 @@ def _summarize_xlsx_file(
         wb_formula.close()
         wb_values.close()
 
-    status = "fail" if total_errors > 0 else ("warn" if total_uncached_formulas > 0 else "pass")
-    return {
+    status = (
+        "fail"
+        if total_errors > 0
+        else ("warn" if (total_uncached_formulas > 0 or total_packed_rows > 0) else "pass")
+    )
+    out: dict[str, Any] = {
         "status": status,
         "sheet_count": len(all_sheet_names),
         "sheet_names": all_sheet_names,
         "total_formula_cells": total_formulas,
         "total_uncached_formulas": total_uncached_formulas,
         "total_excel_errors": total_errors,
+        "total_packed_multi_limit_rows": total_packed_rows,
         "sheets": sheets_out,
     }
+    if total_packed_rows > 0:
+        out["packed_multi_limit_warning"] = _PACKED_ROW_ADVICE
+    return out
 
 
 def _summarize_docx_file(
@@ -402,6 +483,7 @@ async def handle_audit_xlsx(args: dict[str, Any], ctx: ToolContext) -> ToolResul
             max_preview_rows=max_preview_rows,
             max_preview_cols=max_preview_cols,
             include_preview=True,
+            source_name=resolved,
         )
 
     return json_result(
@@ -478,10 +560,28 @@ def _audit_zip_inner_member(
                 for c in r
                 if c.strip().upper() in _EXCEL_ERRORS or c.strip().lower() == "nan"
             )
+            packed_csv_rows: list[dict[str, Any]] = []
+            packed_csv_count = 0
+            if _REGISTER_NAME_RE.search(info.filename):
+                for ridx, row in enumerate(rows[1:], start=2):
+                    for cidx, cell in enumerate(row):
+                        pnums = _detect_packed_multi_limit(cell)
+                        if pnums:
+                            packed_csv_count += 1
+                            if len(packed_csv_rows) < 15:
+                                packed_csv_rows.append(
+                                    {
+                                        "row": ridx,
+                                        "col": cidx + 1,
+                                        "distinct_limits": pnums[:10],
+                                        "excerpt": cell.strip()[:160],
+                                    }
+                                )
+                            break
             status = "fail" if (len(rows) == 0 or err_cells > 0) else (
-                "warn" if len(col_counts) > 1 else "pass"
+                "warn" if (len(col_counts) > 1 or packed_csv_count > 0) else "pass"
             )
-            return {
+            csv_res: dict[str, Any] = {
                 "kind": "csv",
                 "status": status,
                 "row_count": len(rows),
@@ -489,6 +589,11 @@ def _audit_zip_inner_member(
                 "column_count_distribution": {str(k): v for k, v in col_counts.items()},
                 "error_or_nan_cells": err_cells,
             }
+            if packed_csv_count > 0:
+                csv_res["packed_multi_limit_row_count"] = packed_csv_count
+                csv_res["packed_multi_limit_rows"] = packed_csv_rows
+                csv_res["packed_multi_limit_warning"] = _PACKED_ROW_ADVICE
+            return csv_res
         except Exception as exc:
             return {"kind": "csv", "status": "fail", "error": str(exc)}
 
@@ -541,15 +646,24 @@ def _audit_zip_inner_member(
             with os.fdopen(fd, "wb") as fh:
                 fh.write(raw)
             if ext in (".xlsx", ".xlsm"):
-                s = _summarize_xlsx_file(tmp_path, include_preview=False)
-                return {
+                s = _summarize_xlsx_file(tmp_path, include_preview=False, source_name=info.filename)
+                xlsx_res: dict[str, Any] = {
                     "kind": "xlsx",
                     "status": s["status"],
                     "sheets": s["sheet_names"],
                     "formula_cells": s["total_formula_cells"],
                     "uncached_formulas": s["total_uncached_formulas"],
                     "excel_errors": s["total_excel_errors"],
+                    "packed_multi_limit_row_count": s["total_packed_multi_limit_rows"],
                 }
+                if s["total_packed_multi_limit_rows"] > 0:
+                    xlsx_res["packed_multi_limit_rows"] = [
+                        row
+                        for sh in s["sheets"]
+                        for row in sh.get("packed_multi_limit_rows", [])
+                    ][:15]
+                    xlsx_res["packed_multi_limit_warning"] = _PACKED_ROW_ADVICE
+                return xlsx_res
             if ext == ".docx":
                 s = _summarize_docx_file(tmp_path, include_samples=False)
                 return {
@@ -722,10 +836,21 @@ def _audit_zip_sync(
     if inner_failures:
         issues.append(f"Inner deliverable audit failure(s): {inner_failures}")
 
+    packed_register_members = [
+        fn
+        for fn, res in inner_audits.items()
+        if int(res.get("packed_multi_limit_row_count", 0) or 0) > 0
+    ]
+    if packed_register_members:
+        issues.append(
+            f"Packed multi-limit register rows detected in {packed_register_members}. "
+            + _PACKED_ROW_ADVICE
+        )
+
     status = (
         "fail"
         if (bad_crc is not None or symlinks or traversal_paths or missing_required or inner_failures or zero_byte_files)
-        else ("warn" if (duplicates or skipped_over_budget) else "pass")
+        else ("warn" if (duplicates or skipped_over_budget or packed_register_members) else "pass")
     )
 
     return {

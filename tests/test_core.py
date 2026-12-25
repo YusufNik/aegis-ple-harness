@@ -238,12 +238,19 @@ def test_model_quirk_table_and_effort_routing() -> None:
   assert cfg_opus.compact_at_tokens == 160_000
   assert cfg_opus.max_fix_rounds == 2
 
-  # v2.1 prompt protocol guards (traceability, exact demands vs capacity margin,
-  # 0.1 mm clash / 0.0 mm flush geometry, zero cosmetic-polish verifier rejections)
+  # v2.1 + v2.2 prompt protocol guards (traceability, exact demands vs capacity margin,
+  # 0.1 mm clash / 0.0 mm flush geometry, zero cosmetic-polish verifier rejections,
+  # and 4 atomic constraint-register rules)
   assert "Document-to-Register" in INTAKE_SYSTEM_PROMPT
   assert "0.0 mm" in WORKER_SYSTEM_PROMPT and "DCR <=" in WORKER_SYSTEM_PROMPT
   assert "0.1 mm" in VERIFIER_SYSTEM_PROMPT
   assert "NEVER reject or trigger a fix round solely for cosmetic" in VERIFIER_SYSTEM_PROMPT
+  for prompt in (INTAKE_SYSTEM_PROMPT, WORKER_SYSTEM_PROMPT, VERIFIER_SYSTEM_PROMPT):
+    p_low = prompt.lower()
+    assert "one atomic numeric limit per row" in p_low
+    assert "literal printed code coefficients" in p_low
+    assert "per-document clause attribution" in p_low
+    assert "primary member" in p_low and "capacit" in p_low
 
   # v2.0: step_down_effort ladder on Gemini vs no-mid-convo-change on Claude
   assert step_down_effort(neon, "xhigh") == "high"

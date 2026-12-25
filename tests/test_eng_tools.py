@@ -1333,3 +1333,75 @@ def test_v21_ifc_micro_overlap_gate(env: Any) -> None:
     assert {mo["a"]["name"], mo["b"]["name"]} == {"CHW-ENGAGE-1", "CHW-ENGAGE-2"}
     assert any("BVH" in issue and "0.0 mm" in issue for issue in data["issues"])
     assert list(scratch.iterdir()) == []
+
+
+# ---------------------------------------------------------------------------
+# 9. AEGIS-PLE v2.2 regression tests (#91): atomic constraint-register hygiene
+# ---------------------------------------------------------------------------
+
+
+def test_v22_atomic_register_row_hygiene(env: Any) -> None:
+    _, ctx, workdir, scratch = env
+
+    # Case A: Clean atomic constraint_register.xlsx (one numeric limit per row) -> status == "pass"
+    clean_reg = workdir / "clean_constraint_register.xlsx"
+    wb_clean = openpyxl.Workbook()
+    ws_c = wb_clean.active
+    ws_c.title = "Constraint_Register"
+    ws_c.append(["Req_ID", "Clause", "Requirement_Description", "Limit"])
+    ws_c.append(["CRIT-01", "Clause 5.4.1", "Max diaphragm drift ratio <= 0.43 in", "0.43 in"])
+    ws_c.append(["CRIT-02", "Clause 10.2", "Joist spacing 6 ft o.c. (2026-12-25)", "6 ft"])
+    ws_c.append(["CRIT-03", "Table 6-2", "Corner uplift GCp = -3.2", "-3.2"])
+    ws_c.append(["CRIT-04", "Clause 8.1", "Discharge pH between 6.5 and 8.5", "6.5-8.5"])
+    ws_c.append(["CRIT-05", "Clause 3.2", "pg = 63 psf (RC II basis, elev 4,880 ft)", "63 psf"])
+    ws_c.append(["CRIT-06", "Clause 4.1", "Fy = 40 ksi, E = 29,500 ksi", "40 ksi"])
+    wb_clean.save(str(clean_reg))
+
+    res_clean = asyncio.run(
+        execute_tool("audit_xlsx", {"path": "clean_constraint_register.xlsx"}, ctx)
+    )
+    assert not res_clean.is_error
+    cdata = json.loads(res_clean.text)
+    assert cdata["status"] == "pass"
+    assert cdata["total_packed_multi_limit_rows"] == 0
+    assert "packed_multi_limit_warning" not in cdata
+
+    # Case B: Packed 4-limit row in constraint_register.xlsx -> status == "warn" + explicit advice
+    packed_reg = workdir / "constraint_register.xlsx"
+    wb_bad = openpyxl.Workbook()
+    ws_b = wb_bad.active
+    ws_b.title = "Constraints"
+    ws_b.append(["Req_ID", "Clause", "Requirement_Description"])
+    ws_b.append(["CRIT-01", "Clause 5.4.1", "Max diaphragm drift ratio <= 0.43 in"])
+    ws_b.append(["CRIT-CARD", "Clause 7.1", "Max 2 gages, 3 patterns, 12 zones, 14 rectangles"])
+    wb_bad.save(str(packed_reg))
+
+    res_bad = asyncio.run(execute_tool("audit_xlsx", {"path": "constraint_register.xlsx"}, ctx))
+    assert not res_bad.is_error
+    bdata = json.loads(res_bad.text)
+    assert bdata["status"] == "warn"
+    assert bdata["total_packed_multi_limit_rows"] == 1
+    assert "one atomic numeric constraint per row" in bdata["packed_multi_limit_warning"]
+    flagged = bdata["sheets"][0]["packed_multi_limit_rows"][0]
+    assert flagged["row"] == 3
+    assert set(flagged["distinct_limits"]) == {"2", "3", "12", "14"}
+
+    # Case C: audit_zip surfaces packed rows inside BOTH inner XLSX and inner CSV registers
+    reg_zip = workdir / "register_pkg.zip"
+    with zipfile.ZipFile(reg_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.write(packed_reg, arcname="constraint_register.xlsx")
+        zf.writestr(
+            "compliance_matrix.csv",
+            "id,rule\n"
+            "R1,Max 12 zones\n"
+            "R2,\"Max 20 ft span, <= 12 psf dead load, >= 1.5 in bearing\"\n",
+        )
+    res_z = asyncio.run(execute_tool("audit_zip", {"path": "register_pkg.zip"}, ctx))
+    assert not res_z.is_error
+    zdata = json.loads(res_z.text)
+    assert zdata["status"] == "warn"
+    assert zdata["inner_audits"]["constraint_register.xlsx"]["packed_multi_limit_row_count"] == 1
+    assert zdata["inner_audits"]["compliance_matrix.csv"]["packed_multi_limit_row_count"] == 1
+    assert any("Packed multi-limit register rows" in issue for issue in zdata["issues"])
+
+    assert list(scratch.iterdir()) == []
