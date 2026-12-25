@@ -1,0 +1,1299 @@
+"""Serve-side Office, ZIP archive, and dimensional math audit tools.
+
+Provides:
+- ``audit_xlsx``: inspects sheets, dimensions, formula vs hardcoded cells,
+  Excel error tokens (``#REF!``, ``#DIV/0!``, ``#VALUE!``, ``#NAME?``, ``#N/A``,
+  ``#NUM!``, ``#NULL!``, ``#SPILL!``, ``#CALC!``), uncached formulas, and
+  structured table previews.
+- ``audit_docx``: inspects headings, non-empty sections, paragraphs, tables,
+  headers/footers, and placeholder text (``TBD``, ``TODO``, ``[INSERT``).
+- ``audit_zip``: inspects deliverable ``.zip`` archives for required paths,
+  zero-byte files, forbidden symlinks, path traversal, duplicate entries, and
+  recursively summarizes inner XLSX/CSV/DXF/IFC/DOCX/JSON/MD health.
+- ``verify_units_math``: deterministic ``pint`` + ``sympy`` dimensional
+  consistency checker, unit-safe engineering calculator, and equation solver.
+"""
+
+from __future__ import annotations
+
+import ast
+import asyncio
+import contextlib
+import csv
+import fnmatch
+import io
+import json
+import math
+import os
+import posixpath
+import re
+import stat
+import tempfile
+import zipfile
+from collections import Counter
+from typing import Any
+
+import docx
+import ezdxf
+import ifcopenshell
+import openpyxl
+import pint
+import pymupdf
+import sympy
+
+from aegis.tools import ToolContext, ToolResult
+from aegis.tools.workspace import json_result, staged_task_file
+
+_EXCEL_ERRORS = frozenset(
+    {
+        "#REF!",
+        "#DIV/0!",
+        "#VALUE!",
+        "#NAME?",
+        "#N/A",
+        "#NUM!",
+        "#NULL!",
+        "#SPILL!",
+        "#CALC!",
+    }
+)
+_PLACEHOLDER_RE = re.compile(r"\b(TBD|TODO|FIXME|XXX)\b|\[INSERT\b", re.IGNORECASE)
+_MAX_ZIP_EXTRACT_BYTES = 100 * 1024 * 1024
+
+
+# ---------------------------------------------------------------------------
+# Pint UnitRegistry with common physical engineering unit aliases
+# ---------------------------------------------------------------------------
+
+
+def _build_unit_registry() -> pint.UnitRegistry:
+    ureg = pint.UnitRegistry()
+    # Explicitly define standard civil/structural/mechanical/electrical engineering
+    # units (overriding colliding SI-prefixed constants like TR=teramolar_gas_constant,
+    # RT=ronnatesla, and cfm=centifermi in default Pint).
+    ureg.define("psf = lbf / foot ** 2")
+    ureg.define("plf = lbf / foot")
+    ureg.define("klf = kip / foot")
+    ureg.define("pcf = lbf / foot ** 3")
+    ureg.define("TR = 12000 * BTU / hour = RT = ton_refrigeration")
+    ureg.define("cfm = foot ** 3 / minute = CFM")
+    ureg.define("gpm = gallon / minute = GPM")
+    return ureg
+
+
+_UREG = _build_unit_registry()
+
+
+# ---------------------------------------------------------------------------
+# Core reusable audit helpers (also used by audit_zip deep_audit)
+# ---------------------------------------------------------------------------
+
+
+def _summarize_xlsx_file(
+    local_path: str,
+    *,
+    sheets_filter: list[str] | None = None,
+    max_preview_rows: int = 25,
+    max_preview_cols: int = 15,
+    include_preview: bool = True,
+) -> dict[str, Any]:
+    wb_formula = openpyxl.load_workbook(local_path, data_only=False, read_only=False)
+    wb_values = openpyxl.load_workbook(local_path, data_only=True, read_only=False)
+    try:
+        all_sheet_names = list(wb_formula.sheetnames)
+        if sheets_filter:
+            missing = [s for s in sheets_filter if s not in all_sheet_names]
+            if missing:
+                raise ValueError(f"sheet(s) not found: {missing}. Available: {all_sheet_names}")
+            target_sheets = list(sheets_filter)
+        else:
+            target_sheets = all_sheet_names
+
+        sheets_out: list[dict[str, Any]] = []
+        total_errors = 0
+        total_formulas = 0
+        total_uncached_formulas = 0
+
+        for sname in target_sheets:
+            ws_f = wb_formula[sname]
+            ws_v = wb_values[sname]
+            max_row = ws_f.max_row or 0
+            max_col = ws_f.max_column or 0
+
+            non_empty = 0
+            formula_count = 0
+            hardcoded_num = 0
+            hardcoded_str = 0
+            uncached_formulas: list[str] = []
+            excel_errors: list[dict[str, Any]] = []
+
+            # Iterate ONLY populated cells (ws._cells) to avoid materializing millions
+            # of empty cells on sparse workbooks with distant formatting rows.
+            f_cells = ws_f._cells
+            v_cells = ws_v._cells
+            populated_coords = sorted(set(f_cells.keys()) | set(v_cells.keys()))
+
+            for r, c in populated_coords:
+                fc = f_cells.get((r, c))
+                vc = v_cells.get((r, c))
+                fval = fc.value if fc is not None else None
+                vval = vc.value if vc is not None else None
+                if fval is None and vval is None:
+                    continue
+                non_empty += 1
+                coord = f"{openpyxl.utils.get_column_letter(c)}{r}"
+
+                is_formula = isinstance(fval, str) and fval.startswith("=")
+                if is_formula:
+                    formula_count += 1
+                    if vval is None:
+                        uncached_formulas.append(coord)
+                elif isinstance(fval, (int, float)) and not isinstance(fval, bool):
+                    hardcoded_num += 1
+                elif isinstance(fval, str):
+                    hardcoded_str += 1
+
+                # Check BOTH cached value and raw formula/string cell for Excel error tokens
+                v_tok = vval.strip().upper() if isinstance(vval, str) else ""
+                f_tok = fval.strip().upper() if isinstance(fval, str) else ""
+                matched_err: str | None = None
+                if v_tok in _EXCEL_ERRORS:
+                    matched_err = v_tok
+                elif f_tok in _EXCEL_ERRORS:
+                    matched_err = f_tok
+                elif is_formula:
+                    for tok in _EXCEL_ERRORS:
+                        if tok in f_tok:
+                            matched_err = tok
+                            break
+                if matched_err is not None:
+                    excel_errors.append(
+                        {
+                            "cell": f"{sname}!{coord}",
+                            "error": matched_err,
+                            "formula": fval if is_formula else None,
+                            "cached_value": vval,
+                        }
+                    )
+
+            total_errors += len(excel_errors)
+            total_formulas += formula_count
+            total_uncached_formulas += len(uncached_formulas)
+
+            sheet_entry: dict[str, Any] = {
+                "name": sname,
+                "max_row": max_row,
+                "max_col": max_col,
+                "non_empty_cells": non_empty,
+                "formula_cells": formula_count,
+                "hardcoded_numeric_cells": hardcoded_num,
+                "hardcoded_text_cells": hardcoded_str,
+                "uncached_formula_count": len(uncached_formulas),
+                "uncached_formula_samples": uncached_formulas[:25],
+                "excel_error_count": len(excel_errors),
+                "excel_errors": excel_errors[:50],
+            }
+
+            if include_preview and populated_coords:
+                preview_rows: list[list[Any]] = []
+                p_rows = min(max_row, max_preview_rows)
+                p_cols = min(max_col, max_preview_cols)
+                for r in range(1, p_rows + 1):
+                    row_vals: list[Any] = []
+                    for c in range(1, p_cols + 1):
+                        vc = v_cells.get((r, c))
+                        fc = f_cells.get((r, c))
+                        vval = vc.value if vc is not None else None
+                        fval = fc.value if fc is not None else None
+                        if vval is not None:
+                            row_vals.append(vval)
+                        elif isinstance(fval, str) and fval.startswith("="):
+                            row_vals.append(f"[UNCACHED {fval}]")
+                        else:
+                            row_vals.append(fval)
+                    if any(x is not None for x in row_vals):
+                        preview_rows.append(row_vals)
+                sheet_entry["preview"] = preview_rows
+
+            sheets_out.append(sheet_entry)
+    finally:
+        wb_formula.close()
+        wb_values.close()
+
+    status = "fail" if total_errors > 0 else ("warn" if total_uncached_formulas > 0 else "pass")
+    return {
+        "status": status,
+        "sheet_count": len(all_sheet_names),
+        "sheet_names": all_sheet_names,
+        "total_formula_cells": total_formulas,
+        "total_uncached_formulas": total_uncached_formulas,
+        "total_excel_errors": total_errors,
+        "sheets": sheets_out,
+    }
+
+
+def _summarize_docx_file(
+    local_path: str,
+    *,
+    max_paragraphs: int = 100,
+    max_tables: int = 20,
+    include_samples: bool = True,
+) -> dict[str, Any]:
+    doc = docx.Document(local_path)
+
+    headings: list[dict[str, Any]] = []
+    paragraphs_sample: list[dict[str, Any]] = []
+    placeholder_hits: list[dict[str, Any]] = []
+    total_words = 0
+    non_empty_paras = 0
+
+    current_section: dict[str, Any] | None = None
+    for idx, p in enumerate(doc.paragraphs):
+        text = p.text.strip()
+        style_name = str(p.style.name) if p.style and p.style.name else ""
+        is_heading = style_name.startswith("Heading") or style_name in ("Title", "Subtitle")
+        words = len(text.split()) if text else 0
+
+        if text:
+            non_empty_paras += 1
+            total_words += words
+            if _PLACEHOLDER_RE.search(text) and len(placeholder_hits) < 30:
+                placeholder_hits.append({"paragraph_index": idx, "excerpt": text[:160]})
+
+        if is_heading and text:
+            current_section = {
+                "heading": text,
+                "style": style_name,
+                "paragraph_index": idx,
+                "body_paragraphs": 0,
+                "body_words": 0,
+            }
+            headings.append(current_section)
+        elif text and current_section is not None:
+            current_section["body_paragraphs"] += 1
+            current_section["body_words"] += words
+
+        if include_samples and text and len(paragraphs_sample) < max_paragraphs:
+            paragraphs_sample.append({"index": idx, "style": style_name, "text": text[:300]})
+
+    # Also inspect tables (and credit tables toward total words / section check)
+    tables_out: list[dict[str, Any]] = []
+    table_word_count = 0
+    for tidx, tbl in enumerate(doc.tables):
+        nrows = len(tbl.rows)
+        ncols = len(tbl.columns) if nrows > 0 else 0
+        empty_cells = 0
+        total_cells = 0
+        preview_rows: list[list[str]] = []
+        for ridx, row in enumerate(tbl.rows):
+            row_texts: list[str] = []
+            for cell in row.cells:
+                ctext = " ".join(cell.text.split())
+                total_cells += 1
+                if not ctext:
+                    empty_cells += 1
+                else:
+                    table_word_count += len(ctext.split())
+                    if _PLACEHOLDER_RE.search(ctext) and len(placeholder_hits) < 30:
+                        placeholder_hits.append(
+                            {"table_index": tidx, "row": ridx, "excerpt": ctext[:160]}
+                        )
+                row_texts.append(ctext[:120])
+            if include_samples and ridx < 6:
+                preview_rows.append(row_texts[:12])
+        if tidx < max_tables:
+            tables_out.append(
+                {
+                    "table_index": tidx,
+                    "rows": nrows,
+                    "cols": ncols,
+                    "empty_cells": empty_cells,
+                    "total_cells": total_cells,
+                    "preview_rows": preview_rows if include_samples else [],
+                }
+            )
+
+    # Headers / footers
+    header_texts: list[str] = []
+    footer_texts: list[str] = []
+    for sec in doc.sections:
+        ht = " ".join(p.text.strip() for p in sec.header.paragraphs if p.text.strip())
+        ft = " ".join(p.text.strip() for p in sec.footer.paragraphs if p.text.strip())
+        if ht and ht not in header_texts:
+            header_texts.append(ht[:200])
+        if ft and ft not in footer_texts:
+            footer_texts.append(ft[:200])
+
+    # Identify headings with 0 body words (note: a heading followed immediately by a subheading
+    # like Heading 1 -> Heading 2 is normal; flag leaf headings with 0 body words and no tables)
+    empty_sections: list[dict[str, Any]] = []
+    for i, sec in enumerate(headings):
+        if sec["body_words"] > 0:
+            continue
+        # Check if next heading is a deeper subheading (e.g. Heading 1 followed by Heading 2)
+        is_parent_wrapper = False
+        if i + 1 < len(headings):
+            cur_lvl = _heading_level(sec["style"])
+            nxt_lvl = _heading_level(headings[i + 1]["style"])
+            if cur_lvl is not None and nxt_lvl is not None and nxt_lvl > cur_lvl:
+                is_parent_wrapper = True
+        if not is_parent_wrapper:
+            empty_sections.append(sec)
+
+    image_count = len(doc.inline_shapes)
+    status = (
+        "fail"
+        if (total_words + table_word_count == 0)
+        else ("warn" if (empty_sections or placeholder_hits) else "pass")
+    )
+
+    out: dict[str, Any] = {
+        "status": status,
+        "paragraph_count": len(doc.paragraphs),
+        "non_empty_paragraphs": non_empty_paras,
+        "paragraph_word_count": total_words,
+        "table_word_count": table_word_count,
+        "total_words": total_words + table_word_count,
+        "table_count": len(doc.tables),
+        "inline_image_count": image_count,
+        "headers": header_texts,
+        "footers": footer_texts,
+        "heading_count": len(headings),
+        "headings": headings[:80],
+        "empty_section_count": len(empty_sections),
+        "empty_sections": empty_sections[:30],
+        "placeholder_count": len(placeholder_hits),
+        "placeholders": placeholder_hits,
+        "tables": tables_out,
+    }
+    if include_samples:
+        out["paragraphs_preview"] = paragraphs_sample
+    return out
+
+
+def _heading_level(style_name: str) -> int | None:
+    if style_name == "Title":
+        return 0
+    m = re.match(r"Heading\s+(\d+)", style_name)
+    return int(m.group(1)) if m else None
+
+
+# ---------------------------------------------------------------------------
+# Tool handlers: audit_xlsx, audit_docx, audit_zip
+# ---------------------------------------------------------------------------
+
+
+async def handle_audit_xlsx(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+    path = args.get("path")
+    if not isinstance(path, str) or not path.strip():
+        return ToolResult(text="error: 'path' must be a non-empty string", is_error=True)
+
+    sheets = args.get("sheets")
+    if sheets is not None and not isinstance(sheets, list):
+        return ToolResult(text="error: 'sheets' must be a list of sheet names", is_error=True)
+    max_preview_rows = max(1, min(100, int(args.get("max_preview_rows", 25))))
+    max_preview_cols = max(1, min(40, int(args.get("max_preview_cols", 15))))
+
+    async with staged_task_file(ctx, path, suffix=".xlsx") as (local_path, resolved, size_bytes):
+        summary = await asyncio.to_thread(
+            _summarize_xlsx_file,
+            local_path,
+            sheets_filter=[str(s) for s in sheets] if sheets else None,
+            max_preview_rows=max_preview_rows,
+            max_preview_cols=max_preview_cols,
+            include_preview=True,
+        )
+
+    return json_result(
+        {"path": resolved, "bytes": size_bytes, **summary},
+        metadata={
+            "path": resolved,
+            "status": summary["status"],
+            "total_excel_errors": summary["total_excel_errors"],
+        },
+    )
+
+
+async def handle_audit_docx(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+    path = args.get("path")
+    if not isinstance(path, str) or not path.strip():
+        return ToolResult(text="error: 'path' must be a non-empty string", is_error=True)
+
+    max_paragraphs = max(1, min(400, int(args.get("max_paragraphs", 100))))
+    max_tables = max(1, min(50, int(args.get("max_tables", 20))))
+
+    async with staged_task_file(ctx, path, suffix=".docx") as (local_path, resolved, size_bytes):
+        summary = await asyncio.to_thread(
+            _summarize_docx_file,
+            local_path,
+            max_paragraphs=max_paragraphs,
+            max_tables=max_tables,
+            include_samples=True,
+        )
+
+    return json_result(
+        {"path": resolved, "bytes": size_bytes, **summary},
+        metadata={
+            "path": resolved,
+            "status": summary["status"],
+            "total_words": summary["total_words"],
+        },
+    )
+
+
+def _audit_zip_inner_member(
+    zf: zipfile.ZipFile,
+    info: zipfile.ZipInfo,
+    scratch_dir: str,
+) -> dict[str, Any]:
+    """Quick deterministic health check of a single inner deliverable inside a ZIP."""
+    ext = posixpath.splitext(info.filename)[1].lower()
+    try:
+        raw = zf.read(info)
+    except Exception as exc:
+        return {"kind": ext.lstrip(".") or "binary", "status": "fail", "error": f"read failed: {exc}"}
+    if ext == ".json":
+        try:
+            obj = json.loads(raw.decode("utf-8"))
+            kind = type(obj).__name__
+            top_keys = list(obj.keys())[:25] if isinstance(obj, dict) else None
+            return {
+                "kind": "json",
+                "status": "pass",
+                "root_type": kind,
+                "length": len(obj) if isinstance(obj, (dict, list)) else None,
+                "top_keys": top_keys,
+            }
+        except Exception as exc:
+            return {"kind": "json", "status": "fail", "error": str(exc)}
+
+    if ext == ".csv":
+        try:
+            text = raw.decode("utf-8-sig")
+            rows = list(csv.reader(io.StringIO(text)))
+            col_counts = Counter(len(r) for r in rows if any(c.strip() for c in r))
+            err_cells = sum(
+                1
+                for r in rows
+                for c in r
+                if c.strip().upper() in _EXCEL_ERRORS or c.strip().lower() == "nan"
+            )
+            status = "fail" if (len(rows) == 0 or err_cells > 0) else (
+                "warn" if len(col_counts) > 1 else "pass"
+            )
+            return {
+                "kind": "csv",
+                "status": status,
+                "row_count": len(rows),
+                "header": rows[0][:20] if rows else [],
+                "column_count_distribution": {str(k): v for k, v in col_counts.items()},
+                "error_or_nan_cells": err_cells,
+            }
+        except Exception as exc:
+            return {"kind": "csv", "status": "fail", "error": str(exc)}
+
+    if ext == ".pdf":
+        try:
+            doc = pymupdf.open(stream=raw, filetype="pdf")
+            try:
+                page_count = doc.page_count
+                total_chars = 0
+                non_empty_pages = 0
+                image_count = 0
+                for idx in range(min(page_count, 50)):
+                    pg = doc[idx]
+                    txt = (pg.get_text("text") or "").strip()
+                    imgs = pg.get_images(full=False)
+                    total_chars += len(txt)
+                    image_count += len(imgs)
+                    if txt or imgs:
+                        non_empty_pages += 1
+            finally:
+                doc.close()
+            status = "fail" if (page_count == 0 or non_empty_pages == 0) else "pass"
+            return {
+                "kind": "pdf",
+                "status": status,
+                "page_count": page_count,
+                "non_empty_pages_checked": non_empty_pages,
+                "total_text_chars_checked": total_chars,
+                "embedded_images_checked": image_count,
+            }
+        except Exception as exc:
+            return {"kind": "pdf", "status": "fail", "error": str(exc)}
+
+    if ext in (".md", ".txt"):
+        text = raw.decode("utf-8", errors="replace")
+        placeholders = len(_PLACEHOLDER_RE.findall(text))
+        words = len(text.split())
+        return {
+            "kind": "text",
+            "status": "fail" if words == 0 else ("warn" if placeholders > 0 else "pass"),
+            "lines": len(text.splitlines()),
+            "words": words,
+            "placeholder_matches": placeholders,
+        }
+
+    # Formats requiring file path on disk (always deleted in finally)
+    if ext in (".xlsx", ".xlsm", ".docx", ".dxf", ".ifc"):
+        fd, tmp_path = tempfile.mkstemp(prefix="aegis_zip_", suffix=ext, dir=scratch_dir)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(raw)
+            if ext in (".xlsx", ".xlsm"):
+                s = _summarize_xlsx_file(tmp_path, include_preview=False)
+                return {
+                    "kind": "xlsx",
+                    "status": s["status"],
+                    "sheets": s["sheet_names"],
+                    "formula_cells": s["total_formula_cells"],
+                    "uncached_formulas": s["total_uncached_formulas"],
+                    "excel_errors": s["total_excel_errors"],
+                }
+            if ext == ".docx":
+                s = _summarize_docx_file(tmp_path, include_samples=False)
+                return {
+                    "kind": "docx",
+                    "status": s["status"],
+                    "total_words": s["total_words"],
+                    "headings": s["heading_count"],
+                    "tables": s["table_count"],
+                    "empty_sections": s["empty_section_count"],
+                    "placeholders": s["placeholder_count"],
+                }
+            if ext == ".dxf":
+                doc = ezdxf.readfile(tmp_path)
+                msp = doc.modelspace()
+                inserts = sum(1 for e in msp if e.dxftype() == "INSERT")
+                total_ents = len(msp)
+                return {
+                    "kind": "dxf",
+                    "status": "fail" if total_ents == 0 else "pass",
+                    "dxf_version": str(doc.dxfversion),
+                    "modelspace_entities": total_ents,
+                    "layer_count": len(doc.layers),
+                    "block_inserts": inserts,
+                }
+            if ext == ".ifc":
+                model = ifcopenshell.open(tmp_path)
+                n_prod = len(model.by_type("IfcProduct"))
+                n_proj = len(model.by_type("IfcProject"))
+                return {
+                    "kind": "ifc",
+                    "status": "fail" if (n_proj == 0 or n_prod == 0) else "pass",
+                    "schema": str(model.schema),
+                    "projects": n_proj,
+                    "products": n_prod,
+                }
+        except Exception as exc:
+            return {"kind": ext.lstrip("."), "status": "fail", "error": str(exc)}
+        finally:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_path)
+
+    return {"kind": ext.lstrip(".") or "binary", "status": "ok"}
+
+
+def _audit_zip_sync(
+    local_path: str,
+    resolved: str,
+    size_bytes: int,
+    required_paths: list[Any] | None,
+    deep_audit: bool,
+    scratch_dir: str,
+) -> dict[str, Any]:
+    with zipfile.ZipFile(local_path, "r") as zf:
+        infos = zf.infolist()
+        name_counts = Counter(info.filename for info in infos)
+        duplicates = sorted(name for name, cnt in name_counts.items() if cnt > 1)
+
+        symlinks: list[str] = []
+        traversal_paths: list[str] = []
+        zero_byte_files: list[str] = []
+        members: list[dict[str, Any]] = []
+        file_paths: list[str] = []
+        inner_audits: dict[str, Any] = {}
+        skipped_over_budget: list[str] = []
+        extracted_budget = 0
+        deep_exts = {
+            ".pdf",
+            ".xlsx",
+            ".xlsm",
+            ".csv",
+            ".json",
+            ".docx",
+            ".dxf",
+            ".ifc",
+            ".md",
+            ".txt",
+        }
+
+        for info in infos:
+            fname = info.filename
+            is_dir = info.is_dir() or fname.endswith("/")
+            unix_mode = info.external_attr >> 16
+            is_symlink = stat.S_ISLNK(unix_mode)
+
+            norm_parts = posixpath.normpath(fname).split("/")
+            if fname.startswith("/") or ".." in fname.split("/") or norm_parts[0] == "..":
+                traversal_paths.append(fname)
+            if is_symlink:
+                symlinks.append(fname)
+
+            if not is_dir:
+                file_paths.append(fname)
+                if info.file_size == 0:
+                    zero_byte_files.append(fname)
+
+            members.append(
+                {
+                    "path": fname,
+                    "is_dir": is_dir,
+                    "size": info.file_size,
+                    "compressed_size": info.compress_size,
+                    "is_symlink": is_symlink,
+                }
+            )
+
+            if deep_audit and not is_dir and not is_symlink and info.file_size > 0:
+                ext = posixpath.splitext(fname)[1].lower()
+                if ext in deep_exts:
+                    if extracted_budget + info.file_size <= _MAX_ZIP_EXTRACT_BYTES:
+                        extracted_budget += info.file_size
+                        inner_audits[fname] = _audit_zip_inner_member(zf, info, scratch_dir)
+                    else:
+                        skipped_over_budget.append(fname)
+
+        missing_required: list[str] = []
+        matched_required: dict[str, list[str]] = {}
+        wrong_location_required: dict[str, list[str]] = {}
+        if required_paths:
+            for req in [str(r) for r in required_paths]:
+                req_clean = req.removeprefix("./")
+                is_glob = any(ch in req_clean for ch in ("*", "?", "["))
+                if is_glob:
+                    exact_hits = [
+                        fp for fp in file_paths if fnmatch.fnmatch(fp.removeprefix("./"), req_clean)
+                    ]
+                else:
+                    exact_hits = [
+                        fp for fp in file_paths if fp == req_clean or fp.removeprefix("./") == req_clean
+                    ]
+                if exact_hits:
+                    matched_required[req] = exact_hits
+                else:
+                    missing_required.append(req)
+                    if not is_glob:
+                        suffix_hits = [
+                            fp for fp in file_paths if fp.removeprefix("./").endswith("/" + req_clean)
+                        ]
+                        if suffix_hits:
+                            wrong_location_required[req] = suffix_hits
+
+        try:
+            bad_crc = zf.testzip()
+        except Exception as exc:
+            bad_crc = f"<testzip error: {exc}>"
+
+    issues: list[str] = []
+    if bad_crc is not None:
+        issues.append(f"Corrupt ZIP CRC on member: {bad_crc}")
+    if symlinks:
+        issues.append(f"Forbidden symlink(s) inside ZIP: {symlinks}")
+    if traversal_paths:
+        issues.append(f"Unsafe path traversal entries: {traversal_paths}")
+    if duplicates:
+        issues.append(f"Duplicate ZIP entries: {duplicates}")
+    if zero_byte_files:
+        issues.append(f"Zero-byte file(s) inside ZIP: {zero_byte_files}")
+    if missing_required:
+        issues.append(f"Missing required path(s): {missing_required}")
+    if wrong_location_required:
+        issues.append(f"Required file(s) found only at wrong path(s): {wrong_location_required}")
+    if skipped_over_budget:
+        issues.append(
+            f"{len(skipped_over_budget)} member(s) skipped deep audit over "
+            f"{_MAX_ZIP_EXTRACT_BYTES // (1024 * 1024)} MiB budget: {skipped_over_budget[:10]}"
+        )
+
+    inner_failures = [
+        fn for fn, res in inner_audits.items() if res.get("status") == "fail"
+    ]
+    if inner_failures:
+        issues.append(f"Inner deliverable audit failure(s): {inner_failures}")
+
+    status = (
+        "fail"
+        if (bad_crc is not None or symlinks or traversal_paths or missing_required or inner_failures or zero_byte_files)
+        else ("warn" if (duplicates or skipped_over_budget) else "pass")
+    )
+
+    return {
+        "path": resolved,
+        "bytes": size_bytes,
+        "status": status,
+        "issues": issues,
+        "crc_ok": bad_crc is None,
+        "file_count": len(file_paths),
+        "total_uncompressed_bytes": sum(m["size"] for m in members if not m["is_dir"]),
+        "symlinks": symlinks,
+        "traversal_paths": traversal_paths,
+        "duplicate_entries": duplicates,
+        "zero_byte_files": zero_byte_files,
+        "missing_required_paths": missing_required,
+        "wrong_location_paths": wrong_location_required,
+        "matched_required_paths": matched_required,
+        "skipped_over_budget_files": skipped_over_budget,
+        "members": members[:200],
+        "inner_audits": inner_audits,
+    }
+
+
+async def handle_audit_zip(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+    path = args.get("path")
+    if not isinstance(path, str) or not path.strip():
+        return ToolResult(text="error: 'path' must be a non-empty string", is_error=True)
+
+    required_paths = args.get("required_paths")
+    if required_paths is not None and not isinstance(required_paths, list):
+        return ToolResult(text="error: 'required_paths' must be a list of path strings", is_error=True)
+    deep_audit = bool(args.get("deep_audit", True))
+
+    async with staged_task_file(ctx, path, suffix=".zip") as (local_path, resolved, size_bytes):
+        payload = await asyncio.to_thread(
+            _audit_zip_sync,
+            local_path,
+            resolved,
+            size_bytes,
+            required_paths,
+            deep_audit,
+            ctx.scratch_dir,
+        )
+
+    return json_result(
+        payload,
+        metadata={
+            "path": resolved,
+            "status": payload["status"],
+            "file_count": payload["file_count"],
+        },
+    )
+
+
+# ---------------------------------------------------------------------------
+# Deterministic Pint + SymPy engineering math & unit verifier
+# ---------------------------------------------------------------------------
+
+_MAX_SAFE_EXPONENT = 1000.0
+
+
+def _dimensionless_float(x: Any) -> float:
+    """Convert scalar or dimensionless Pint Quantity to float (raises DimensionalityError if dimensional)."""
+    if isinstance(x, pint.Quantity):
+        return float(x.to("dimensionless").magnitude)
+    return float(x)
+
+
+_SAFE_MATH_FUNCS: dict[str, Any] = {
+    "sqrt": lambda x: x ** 0.5,
+    "abs": abs,
+    "min": min,
+    "max": max,
+    "round": round,
+    "ceil": lambda x: math.ceil(_dimensionless_float(x)),
+    "floor": lambda x: math.floor(_dimensionless_float(x)),
+    "sin": lambda x: math.sin(x.to("rad").magnitude) if isinstance(x, pint.Quantity) else math.sin(x),
+    "cos": lambda x: math.cos(x.to("rad").magnitude) if isinstance(x, pint.Quantity) else math.cos(x),
+    "tan": lambda x: math.tan(x.to("rad").magnitude) if isinstance(x, pint.Quantity) else math.tan(x),
+    "asin": lambda x: math.asin(_dimensionless_float(x)),
+    "acos": lambda x: math.acos(_dimensionless_float(x)),
+    "atan": lambda x: math.atan(_dimensionless_float(x)),
+    "atan2": lambda y, x: math.atan2(_dimensionless_float(y), _dimensionless_float(x)),
+    "log": lambda x, *rest: math.log(_dimensionless_float(x), *[_dimensionless_float(r) for r in rest]),
+    "log10": lambda x: math.log10(_dimensionless_float(x)),
+    "exp": lambda x: math.exp(_dimensionless_float(x)),
+}
+
+_SAFE_SYMPY_FUNCS: dict[str, Any] = {
+    "sqrt": sympy.sqrt,
+    "abs": sympy.Abs,
+    "Abs": sympy.Abs,
+    "sin": sympy.sin,
+    "cos": sympy.cos,
+    "tan": sympy.tan,
+    "asin": sympy.asin,
+    "acos": sympy.acos,
+    "atan": sympy.atan,
+    "exp": sympy.exp,
+    "log": sympy.log,
+    "log10": lambda x: sympy.log(x, 10),
+}
+
+_SAFE_CONSTANTS: dict[str, Any] = {
+    "pi": math.pi,
+    "e": math.e,
+    "g": _UREG.Quantity(9.80665, "m / s**2"),
+    "g_imp": _UREG.Quantity(32.17405, "ft / s**2"),
+}
+
+
+def _eval_ast_pint(node: ast.AST, env: dict[str, Any]) -> Any:
+    """Safely evaluate an arithmetic AST with Pint Quantities (no arbitrary code exec)."""
+    if isinstance(node, ast.Expression):
+        return _eval_ast_pint(node.body, env)
+    if isinstance(node, ast.Constant):
+        if isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+            return node.value
+        raise ValueError(f"unsupported literal type: {type(node.value).__name__}")
+    if isinstance(node, ast.Name):
+        if node.id in env:
+            return env[node.id]
+        if node.id in _SAFE_CONSTANTS:
+            return _SAFE_CONSTANTS[node.id]
+        raise ValueError(f"unknown variable or constant '{node.id}'")
+    if isinstance(node, ast.UnaryOp):
+        val = _eval_ast_pint(node.operand, env)
+        if isinstance(node.op, ast.UAdd):
+            return +val
+        if isinstance(node.op, ast.USub):
+            return -val
+        raise ValueError(f"unsupported unary op: {type(node.op).__name__}")
+    if isinstance(node, ast.BinOp):
+        left = _eval_ast_pint(node.left, env)
+        right = _eval_ast_pint(node.right, env)
+        if isinstance(node.op, ast.Add):
+            return left + right
+        if isinstance(node.op, ast.Sub):
+            return left - right
+        if isinstance(node.op, ast.Mult):
+            return left * right
+        if isinstance(node.op, ast.Div):
+            return left / right
+        if isinstance(node.op, ast.FloorDiv):
+            return left // right
+        if isinstance(node.op, ast.Mod):
+            return left % right
+        if isinstance(node.op, ast.Pow):
+            exp = _dimensionless_float(right)
+            if abs(exp) > _MAX_SAFE_EXPONENT:
+                raise ValueError(f"exponent magnitude {abs(exp)} exceeds safe limit {_MAX_SAFE_EXPONENT}")
+            return left ** exp
+        raise ValueError(f"unsupported binary op: {type(node.op).__name__}")
+    if isinstance(node, ast.Call):
+        if not isinstance(node.func, ast.Name) or node.keywords:
+            raise ValueError("only direct positional math function calls are allowed")
+        fn = _SAFE_MATH_FUNCS.get(node.func.id)
+        if fn is None:
+            raise ValueError(f"unsupported function '{node.func.id}'")
+        call_args = [_eval_ast_pint(a, env) for a in node.args]
+        return fn(*call_args)
+    raise ValueError(f"unsupported AST expression element: {type(node).__name__}")
+
+
+def _ast_node_to_sympy(node: ast.AST, sym_cache: dict[str, sympy.Symbol]) -> sympy.Expr:
+    """Strictly AST-whitelisted SymPy builder (no eval; preserves engineering symbols E, I, Fy, etc.)."""
+    if isinstance(node, ast.Expression):
+        return _ast_node_to_sympy(node.body, sym_cache)
+    if isinstance(node, ast.Constant):
+        if isinstance(node.value, int) and not isinstance(node.value, bool):
+            return sympy.Integer(node.value)
+        if isinstance(node.value, float):
+            return sympy.Float(node.value)
+        raise ValueError(f"unsupported literal type in symbolic expression: {type(node.value).__name__}")
+    if isinstance(node, ast.Name):
+        name = node.id
+        if name == "pi":
+            return sympy.pi
+        if name not in sym_cache:
+            sym_cache[name] = sympy.Symbol(name)
+        return sym_cache[name]
+    if isinstance(node, ast.UnaryOp):
+        val = _ast_node_to_sympy(node.operand, sym_cache)
+        if isinstance(node.op, ast.UAdd):
+            return +val
+        if isinstance(node.op, ast.USub):
+            return -val
+        raise ValueError(f"unsupported unary op: {type(node.op).__name__}")
+    if isinstance(node, ast.BinOp):
+        left = _ast_node_to_sympy(node.left, sym_cache)
+        right = _ast_node_to_sympy(node.right, sym_cache)
+        if isinstance(node.op, ast.Add):
+            return left + right
+        if isinstance(node.op, ast.Sub):
+            return left - right
+        if isinstance(node.op, ast.Mult):
+            return left * right
+        if isinstance(node.op, ast.Div):
+            return left / right
+        if isinstance(node.op, ast.Pow):
+            if right.is_number:
+                try:
+                    if abs(float(right.evalf())) > _MAX_SAFE_EXPONENT:
+                        raise ValueError(
+                            f"symbolic exponent exceeds safe limit {_MAX_SAFE_EXPONENT}"
+                        )
+                except ValueError:
+                    raise
+                except Exception:
+                    pass
+            return left ** right
+        raise ValueError(f"unsupported binary op in symbolic expression: {type(node.op).__name__}")
+    if isinstance(node, ast.Call):
+        if not isinstance(node.func, ast.Name) or node.keywords:
+            raise ValueError("only direct positional symbolic math function calls are allowed")
+        fn = _SAFE_SYMPY_FUNCS.get(node.func.id)
+        if fn is None:
+            raise ValueError(f"unsupported symbolic function '{node.func.id}'")
+        call_args = [_ast_node_to_sympy(a, sym_cache) for a in node.args]
+        return fn(*call_args)
+    raise ValueError(f"unsupported syntax in symbolic expression: {type(node).__name__}")
+
+
+def _safe_parse_sympy(expr_str: str, sym_cache: dict[str, sympy.Symbol]) -> sympy.Expr:
+    text = str(expr_str).strip().replace("^", "**")
+    if not text:
+        raise ValueError("empty symbolic expression")
+    tree = ast.parse(text, mode="eval")
+    return _ast_node_to_sympy(tree, sym_cache)
+
+
+def _parse_quantity(val: Any) -> Any:
+    if isinstance(val, (int, float)):
+        return float(val)
+    text = str(val).strip()
+    if not text:
+        raise ValueError("empty quantity string")
+    return _UREG.Quantity(text)
+
+
+def _format_quantity(q: Any, target_unit: str | None = None) -> dict[str, Any]:
+    if not isinstance(q, pint.Quantity):
+        val = float(q)
+        if target_unit:
+            q = _UREG.Quantity(val, "dimensionless").to(target_unit)
+        else:
+            return {
+                "magnitude": val,
+                "units": "dimensionless",
+                "dimensionality": "dimensionless",
+                "formatted": f"{val:.10g}",
+            }
+
+    if target_unit:
+        q = q.to(target_unit)
+    base = q.to_base_units()
+    return {
+        "magnitude": float(q.magnitude),
+        "units": str(q.units),
+        "dimensionality": str(q.dimensionality),
+        "formatted": f"{q.magnitude:.10g} {q.units}",
+        "si_base": f"{base.magnitude:.10g} {base.units}",
+    }
+
+
+def _verify_units_math_sync(args: dict[str, Any]) -> ToolResult:
+    expression = args.get("expression")
+    variables = args.get("variables")
+    target_unit = args.get("target_unit")
+    equations = args.get("equations")
+    check_equiv = args.get("check_equivalence")
+
+    if not expression and not equations and not check_equiv:
+        return ToolResult(
+            text="error: provide at least one of 'expression', 'equations', or 'check_equivalence'",
+            is_error=True,
+        )
+
+    out: dict[str, Any] = {"status": "pass"}
+
+    # Mode A: Unit-safe dimensional expression evaluation (Pint)
+    if expression:
+        env: dict[str, Any] = {}
+        parsed_vars: dict[str, str] = {}
+        if variables:
+            if not isinstance(variables, dict):
+                return ToolResult(text="error: 'variables' must be a dict mapping name -> quantity string", is_error=True)
+            for k, v in variables.items():
+                q = _parse_quantity(v)
+                env[str(k)] = q
+                parsed_vars[str(k)] = str(q)
+
+        try:
+            tree = ast.parse(str(expression).strip(), mode="eval")
+            result = _eval_ast_pint(tree, env)
+            formatted = _format_quantity(result, target_unit=str(target_unit) if target_unit else None)
+            out["evaluation"] = {
+                "expression": str(expression),
+                "variables": parsed_vars,
+                "dimensionally_consistent": True,
+                "result": formatted,
+            }
+        except pint.DimensionalityError as exc:
+            out["status"] = "fail"
+            out["evaluation"] = {
+                "expression": str(expression),
+                "variables": parsed_vars,
+                "dimensionally_consistent": False,
+                "error": f"DimensionalityError: {exc}",
+            }
+        except Exception as exc:
+            out["status"] = "fail"
+            out["evaluation"] = {
+                "expression": str(expression),
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+
+    # Mode B: Symbolic / algebraic equation solver (AST-whitelisted SymPy)
+    if equations:
+        if not isinstance(equations, list):
+            return ToolResult(text="error: 'equations' must be a list of equation strings", is_error=True)
+        sym_cache: dict[str, sympy.Symbol] = {}
+        sympy_eqs: list[sympy.Eq] = []
+        all_syms: set[sympy.Symbol] = set()
+        for eq_str in equations:
+            s = str(eq_str).strip()
+            if "=" in s:
+                lhs_s, rhs_s = s.split("=", 1)
+                lhs = _safe_parse_sympy(lhs_s, sym_cache)
+                rhs = _safe_parse_sympy(rhs_s, sym_cache)
+                eq = sympy.Eq(lhs, rhs)
+            else:
+                lhs = _safe_parse_sympy(s, sym_cache)
+                eq = sympy.Eq(lhs, 0)
+            sympy_eqs.append(eq)
+            all_syms.update(eq.free_symbols)
+
+        solve_vars = args.get("solve_for")
+        if solve_vars:
+            target_syms = [sym_cache.get(str(v), sympy.Symbol(str(v))) for v in solve_vars]
+        else:
+            target_syms = sorted(all_syms, key=lambda x: x.name)
+
+        sol = sympy.solve(sympy_eqs, target_syms, dict=True)
+        formatted_sols: list[dict[str, Any]] = []
+        for item in sol[:20]:
+            entry: dict[str, Any] = {}
+            for sym, expr in item.items():
+                val_dict: dict[str, Any] = {"exact": str(expr)}
+                with contextlib.suppress(Exception):
+                    if expr.is_number:
+                        val_dict["numeric"] = complex(expr.evalf()) if not expr.is_real else float(expr.evalf())
+                entry[str(sym)] = val_dict
+            formatted_sols.append(entry)
+
+        out["symbolic_solve"] = {
+            "equations": [str(e) for e in equations],
+            "variables": [str(s) for s in target_syms],
+            "solution_count": len(sol),
+            "solutions": formatted_sols,
+        }
+
+    # Mode C: Dimensional or algebraic equivalence check
+    if check_equiv:
+        if not isinstance(check_equiv, list) or len(check_equiv) != 2:
+            return ToolResult(
+                text="error: 'check_equivalence' must be a 2-element list [lhs, rhs]",
+                is_error=True,
+            )
+        lhs_raw, rhs_raw = str(check_equiv[0]), str(check_equiv[1])
+        try:
+            ql = _parse_quantity(lhs_raw)
+            qr = _parse_quantity(rhs_raw)
+            if isinstance(ql, pint.Quantity) or isinstance(qr, pint.Quantity):
+                ql_q = ql if isinstance(ql, pint.Quantity) else _UREG.Quantity(ql)
+                qr_q = qr if isinstance(qr, pint.Quantity) else _UREG.Quantity(qr)
+                if ql_q.dimensionality != qr_q.dimensionality:
+                    out["equivalence"] = {
+                        "equivalent": False,
+                        "mode": "pint",
+                        "reason": (
+                            f"dimensionality mismatch: {ql_q.dimensionality} vs {qr_q.dimensionality}"
+                        ),
+                    }
+                    out["status"] = "fail"
+                else:
+                    qr_conv = qr_q.to(ql_q.units)
+                    rel_diff = abs(ql_q.magnitude - qr_conv.magnitude) / max(
+                        1e-12, abs(ql_q.magnitude), abs(qr_conv.magnitude)
+                    )
+                    eq_ok = rel_diff <= 1e-6
+                    out["equivalence"] = {
+                        "equivalent": eq_ok,
+                        "mode": "pint",
+                        "lhs": f"{ql_q.magnitude:.10g} {ql_q.units}",
+                        "rhs_converted": f"{qr_conv.magnitude:.10g} {qr_conv.units}",
+                        "relative_diff": rel_diff,
+                    }
+                    if not eq_ok:
+                        out["status"] = "fail"
+            else:
+                raise ValueError("not quantities")
+        except Exception:
+            sym_cache_eq: dict[str, sympy.Symbol] = {}
+            sl = _safe_parse_sympy(lhs_raw, sym_cache_eq)
+            sr = _safe_parse_sympy(rhs_raw, sym_cache_eq)
+            diff = sympy.simplify(sl - sr)
+            eq_ok = diff == 0
+            out["equivalence"] = {
+                "equivalent": eq_ok,
+                "mode": "sympy",
+                "simplified_difference": str(diff),
+            }
+            if not eq_ok:
+                out["status"] = "fail"
+
+    return json_result(out, metadata={"status": out["status"]})
+
+
+async def handle_verify_units_math(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+    del ctx  # purely deterministic serve-side evaluation
+    return await asyncio.to_thread(_verify_units_math_sync, args)
+
+
+TOOL_SCHEMAS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "audit_xlsx",
+            "description": (
+                "Deterministically audit an Excel (.xlsx) workbook: inspects every sheet, "
+                "dimensions, formula cells vs hardcoded cells, detects Excel error tokens "
+                "(#REF!, #DIV/0!, #VALUE!, #NAME?, #N/A, #NUM!), flags uncached formulas, "
+                "and returns structured table previews."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Path to .xlsx file in task workspace."},
+                    "sheets": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional list of sheet names to inspect (default all sheets).",
+                    },
+                    "max_preview_rows": {
+                        "type": "integer",
+                        "description": "Max rows per sheet preview (default 25).",
+                        "default": 25,
+                    },
+                    "max_preview_cols": {
+                        "type": "integer",
+                        "description": "Max columns per sheet preview (default 15).",
+                        "default": 15,
+                    },
+                },
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "audit_docx",
+            "description": (
+                "Deterministically audit a Word (.docx) document: inspects heading outline, "
+                "section word counts, flags empty sections and TBD/TODO placeholders, "
+                "summarizes tables, headers/footers, and inline images."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Path to .docx file in task workspace."},
+                    "max_paragraphs": {
+                        "type": "integer",
+                        "description": "Max preview paragraphs (default 100).",
+                        "default": 100,
+                    },
+                    "max_tables": {
+                        "type": "integer",
+                        "description": "Max table summaries (default 20).",
+                        "default": 20,
+                    },
+                },
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "audit_zip",
+            "description": (
+                "Deterministically audit a deliverable .zip archive: checks CRC integrity, "
+                "required paths, zero-byte files, forbidden symlinks, path traversal, "
+                "duplicate entries, and recursively audits inner PDF/XLSX/CSV/DXF/IFC/DOCX/JSON/MD files."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Path to .zip file in task workspace."},
+                    "required_paths": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional list of expected file paths or glob patterns inside the archive.",
+                    },
+                    "deep_audit": {
+                        "type": "boolean",
+                        "description": "Recursively inspect inner XLSX/CSV/JSON/DOCX/DXF/IFC/MD deliverables (default true).",
+                        "default": True,
+                    },
+                },
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "verify_units_math",
+            "description": (
+                "Deterministic Pint + SymPy engineering calculator and dimensional verifier. "
+                "Evaluates unit-bearing expressions with strict dimensionality checks (supporting "
+                "kW, kVA, TR, BTU/hr, cfm, gpm, psi, ksi, psf, plf, kip, MPa, degF, etc.), "
+                "solves algebraic equations symbolically, and checks unit/algebraic equivalence."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "expression": {
+                        "type": "string",
+                        "description": "Arithmetic expression using variable names (e.g. 'P / (sqrt(3) * V * pf)').",
+                    },
+                    "variables": {
+                        "type": "object",
+                        "additionalProperties": {"type": "string"},
+                        "description": "Mapping of variable names to unit-bearing values (e.g. {'P': '150 kW', 'V': '480 V', 'pf': '0.85'}).",
+                    },
+                    "target_unit": {
+                        "type": "string",
+                        "description": "Optional target unit to convert the expression result into (e.g. 'A', 'kips', 'TR').",
+                    },
+                    "equations": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional list of algebraic equations to solve with SymPy (e.g. ['x + y = 10', '2*x - y = 2']).",
+                    },
+                    "solve_for": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional list of symbol names to solve for in 'equations'.",
+                    },
+                    "check_equivalence": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "minItems": 2,
+                        "maxItems": 2,
+                        "description": "Optional [lhs, rhs] pair to test dimensional or symbolic equivalence (e.g. ['100 TR', '1200000 BTU/hour']).",
+                    },
+                },
+                "required": [],
+            },
+        },
+    },
+]
+
+TOOL_HANDLERS = {
+    "audit_xlsx": handle_audit_xlsx,
+    "audit_docx": handle_audit_docx,
+    "audit_zip": handle_audit_zip,
+    "verify_units_math": handle_verify_units_math,
+}

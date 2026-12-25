@@ -1,0 +1,1122 @@
+"""Unit tests for AEGIS-PLE core runtime (config, LLM client, MCP, context, orchestrator, cancel)."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+from typing import Any
+
+import httpx
+
+from aegis.config import (
+    HarnessConfig,
+    TokenTelemetry,
+    resolve_model_spec,
+    select_effort,
+)
+from aegis.context import ConstraintLedger, ContextManager
+from aegis.llm_client import (
+    LLMClient,
+    Reply,
+    append_tool_results,
+    build_anthropic_payload,
+    build_openai_payload,
+    parse_tool_arguments,
+)
+from aegis.mcp_client import (
+    MCPManager,
+    _format_mcp_result,
+    is_mutating_tool_name,
+    is_tool_read_only,
+)
+from aegis.orchestrator import (
+    AegisOrchestrator,
+    _is_pass_verdict,
+    is_trivial_task,
+)
+from aegis.tools import ImageBlock, ToolResult
+import serve
+import taskbridge
+
+
+class FakeSession:
+  """In-memory mock matching `taskbridge.Session` / `TaskSession`."""
+
+  def __init__(
+      self,
+      instruction: str = "Create /app/hello.txt with HELLO",
+      workdir: str = "/app",
+      time_left_sec: float | None = 3600.0,
+      mcp_servers: list[dict[str, Any]] | None = None,
+  ):
+    self.instruction = instruction
+    self.workdir = workdir
+    self.limits: dict[str, Any] = {
+        "agent_timeout_sec": time_left_sec or 3600,
+        "exec_timeout_sec": 600,
+    }
+    self.mcp_servers: list[dict[str, Any]] = mcp_servers or []
+    self.final_message: str = ""
+    self._time_left = time_left_sec
+    self.files: dict[str, bytes] = {}
+    self.logs: list[str] = []
+    self.usages: list[tuple[str, int, int, int]] = []
+    self.http_handler: Any = None
+    self.exec_handler: Any = None
+
+  def time_left(self) -> float | None:
+    return self._time_left
+
+  async def exec(self, command: str, timeout_sec: int = 120) -> dict[str, Any]:
+    if self.exec_handler is not None:
+      return await self.exec_handler(command, timeout_sec)
+    return {
+        "ok": True,
+        "exit_code": 0,
+        "output": "\n".join(sorted(self.files.keys())),
+        "truncated": False,
+        "timed_out": False,
+    }
+
+  async def read_file(self, path: str) -> bytes:
+    if path not in self.files:
+      raise taskbridge.TaskError(f"file not found: {path}")
+    return self.files[path]
+
+  async def write_file(
+      self, path: str, data: bytes | str, append: bool = False
+  ) -> int:
+    raw = data.encode("utf-8") if isinstance(data, str) else bytes(data)
+    if append and path in self.files:
+      self.files[path] += raw
+    else:
+      self.files[path] = raw
+    return len(self.files[path])
+
+  async def http(
+      self,
+      url: str,
+      method: str = "POST",
+      headers: dict[str, str] | None = None,
+      body: bytes = b"",
+      timeout_sec: int = 120,
+  ) -> dict[str, Any]:
+    assert self.http_handler is not None, "http_handler not configured"
+    return await self.http_handler(url, method, headers or {}, body, timeout_sec)
+
+  async def log(self, text: str) -> None:
+    self.logs.append(text)
+
+  async def usage(
+      self,
+      model: str,
+      input_tokens: int = 0,
+      output_tokens: int = 0,
+      cache_read_tokens: int = 0,
+  ) -> None:
+    self.usages.append((model, input_tokens, output_tokens, cache_read_tokens))
+
+
+def _count_cache_controls(obj: Any) -> int:
+  if isinstance(obj, dict):
+    total = 1 if "cache_control" in obj else 0
+    return total + sum(_count_cache_controls(v) for v in obj.values())
+  if isinstance(obj, list):
+    return sum(_count_cache_controls(v) for v in obj)
+  return 0
+
+
+def _sample_tools() -> list[dict[str, Any]]:
+  return [
+      {
+          "type": "function",
+          "function": {
+              "name": "read_file",
+              "description": "Read a file",
+              "strict": True,
+              "parameters": {
+                  "$schema": "http://json-schema.org/draft-07/schema#",
+                  "type": "object",
+                  "properties": {"path": {"type": "string"}},
+                  "required": ["path"],
+              },
+          },
+      },
+      {
+          "type": "function",
+          "function": {
+              "name": "bash",
+              "description": "Run shell command",
+              "parameters": {
+                  "type": "object",
+                  "properties": {"command": {"type": "string"}},
+                  "required": ["command"],
+              },
+          },
+      },
+  ]
+
+
+# ---------------------------------------------------------------------------
+# 1. Config, Model Quirk Table, Effort Routing & Telemetry
+# ---------------------------------------------------------------------------
+
+
+def test_model_quirk_table_and_effort_routing() -> None:
+  assert callable(serve.solve)
+
+  neon = resolve_model_spec("google-cloud/gemini-4-neon")
+  helium = resolve_model_spec("google-cloud/gemini-helium")
+  opus = resolve_model_spec("google-cloud/claude-opus-5-5")
+  gpt_oss = resolve_model_spec("google-cloud/gpt-oss-120b")
+  gemma = resolve_model_spec("google-cloud/gemma-4-26b")
+
+  assert neon.forbid_thinking_budget is True
+  assert neon.preserve_thought_signature is True
+  assert neon.default_effort == "xhigh"
+  assert "max" not in neon.effort_levels
+
+  assert helium.forbid_thinking_budget is True
+  assert "minimal" in helium.effort_levels
+  assert helium.default_effort == "xhigh"
+
+  assert opus.uses_cache_control is True
+  assert opus.preserve_thinking_blocks is True
+  assert opus.forbid_vertex_claude_params is True
+  assert opus.no_mid_convo_effort_change is True
+  assert opus.default_effort == "max"
+
+  assert gpt_oss.context_window == 131_072
+  assert gpt_oss.default_compact_at == 90_000
+  assert gemma.default_effort is None
+
+  cfg = HarnessConfig.from_env({
+      "MODEL_NAME": "gemini-helium",
+      "MODEL_BASE_URL": "http://localhost:4000/v1",
+      "MODEL_API_KEY": "test-proxy-token",
+      "AEGIS_ENABLE_EFFORT_ROUTING": "1",
+      "AEGIS_ENABLE_VERIFIER": "0",
+      "AEGIS_ENABLE_MCP_BOOTSTRAP": "0",
+      "AEGIS_ENABLE_ENG_TOOLS": "0",
+  })
+  assert cfg.enable_effort_routing is True
+  assert cfg.enable_verifier is False
+  assert cfg.enable_mcp_bootstrap is False
+  assert cfg.enable_eng_tools is False
+  assert select_effort(helium, "trivial", cfg) == "minimal"
+  assert select_effort(helium, "intake", cfg) == "medium"
+  assert select_effort(helium, "solve", cfg) == "xhigh"
+  assert select_effort(neon, "trivial", cfg) == "low"
+  assert select_effort(opus, "solve", cfg) == "max"
+  assert select_effort(gemma, "solve", cfg) is None
+
+  # Override "max" on Gemini coerces safely to "xhigh"
+  cfg_override = HarnessConfig.from_env(
+      {"MODEL_NAME": "gemini-4-neon", "REASONING_EFFORT": "max"}
+  )
+  assert select_effort(neon, "solve", cfg_override) == "xhigh"
+
+  # Telemetry cost estimation
+  tel = TokenTelemetry(neon)
+  tel.record(
+      "solve",
+      input_tokens=1_000_000,
+      output_tokens=100_000,
+      cache_read_tokens=800_000,
+  )
+  # uncached 0.2M * $3 = $0.60, cached 0.8M * $0.15 = $0.12, out 0.1M * $15 = $1.50
+  assert abs(tel.estimated_cost_usd() - 2.22) < 1e-6
+
+
+# ---------------------------------------------------------------------------
+# 2. LLM Request Formatting & Provider Quirks
+# ---------------------------------------------------------------------------
+
+
+def test_gemini_4_neon_and_helium_never_send_thinking_budget_and_preserve_thought_sig() -> None:
+  for model_id in ("google-cloud/gemini-4-neon", "google-cloud/gemini-helium"):
+    spec = resolve_model_spec(model_id)
+    messages = [
+        {"role": "system", "content": "You are an engineer."},
+        {"role": "user", "content": "Check beam."},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{
+                "id": "call_1",
+                "type": "function",
+                "extra_content": {"google": {"thought_signature": "sig_abc123"}},
+                "function": {
+                    "name": "read_file",
+                    "arguments": '{"path": "a.txt"}',
+                },
+            }],
+        },
+        {"role": "tool", "tool_call_id": "call_1", "content": "ok"},
+    ]
+    payload = build_openai_payload(
+        messages=messages,
+        tools=_sample_tools(),
+        spec=spec,
+        model_name=model_id,
+        max_output_tokens=16_000,
+        effort="xhigh",
+        tool_choice="auto",
+        extra_params={
+            "thinkingBudget": 4096,
+            "thinking_budget": 4096,
+            "thinkingConfig": {"thinkingBudget": 0, "thinkingLevel": "HIGH"},
+        },
+    )
+    assert "thinkingBudget" not in payload
+    assert "thinking_budget" not in payload
+    assert "thinkingBudget" not in payload.get("thinkingConfig", {})
+    assert payload["reasoning_effort"] == "xhigh"
+    assert (
+        payload["messages"][2]["tool_calls"][0]["extra_content"]["google"][
+            "thought_signature"
+        ]
+        == "sig_abc123"
+    )
+    assert _count_cache_controls(payload) == 0
+
+
+def test_claude_opus_5_5_quirks_cache_control_and_forbidden_params() -> None:
+  spec = resolve_model_spec("google-cloud/claude-opus-5-5")
+  messages = [
+      {"role": "system", "content": "System prompt"},
+      {"role": "user", "content": "Task 1"},
+      {
+          "role": "assistant",
+          "content": "Let me check",
+          "thinking_blocks": [{
+              "type": "thinking",
+              "thinking": "deep thought",
+              "signature": "sig_valid",
+          }],
+      },
+      {"role": "user", "content": "Follow up"},
+      {"role": "assistant", "content": "Working"},
+      {"role": "user", "content": "Latest message"},
+  ]
+  orig_snapshot = json.dumps(messages)
+  payload = build_openai_payload(
+      messages=messages,
+      tools=_sample_tools(),
+      spec=spec,
+      model_name="claude-opus-5-5",
+      max_output_tokens=32_000,
+      effort="max",
+      tool_choice="required",  # forbidden on Vertex Claude -> coerced to "auto"
+      extra_params={
+          "temperature": 0.2,
+          "top_p": 0.9,
+          "top_k": 40,
+          "budget_tokens": 10000,
+          "thinking": {"type": "disabled"},
+      },
+  )
+  assert json.dumps(messages) == orig_snapshot
+  for bad in ("temperature", "top_p", "top_k", "budget_tokens", "thinking"):
+    assert bad not in payload
+  assert payload["tool_choice"] == "auto"
+  assert "strict" not in payload["tools"][0]["function"]
+  cc_count = _count_cache_controls(payload)
+  assert 2 <= cc_count <= 4
+  assert payload["tools"][-1]["cache_control"] == {"type": "ephemeral"}
+  assert payload["messages"][0]["content"][0]["cache_control"] == {
+      "type": "ephemeral"
+  }
+  assert payload["messages"][-1]["content"][0]["cache_control"] == {
+      "type": "ephemeral"
+  }
+
+
+def test_reply_merges_claude_thinking_blocks_and_gemini_extra_content() -> None:
+  reply = Reply()
+  reply.add_delta({
+      "thinking_blocks": [{"type": "thinking", "thinking": "step 1. "}],
+      "tool_calls": [{
+          "index": 0,
+          "id": "call_g1",
+          "extra_content": {"google": {"thought_signature": "TSIG_999"}},
+          "function": {"name": "read_file", "arguments": '{"pa'},
+      }],
+  })
+  reply.add_delta({
+      "thinking_blocks": [
+          {
+              "type": "thinking",
+              "thinking": "step 2.",
+              "signature": "CLAUDE_SIG_1",
+          },
+          {"type": "thinking", "thinking": "unsigned trailing thought"},
+      ],
+      "tool_calls": [{
+          "index": 0,
+          "function": {"arguments": 'th": "spec.pdf"}'},
+      }],
+  })
+  reply.finalize_calls(1)
+  msg = reply.to_message()
+  assert len(msg["thinking_blocks"]) == 1
+  assert msg["thinking_blocks"][0]["thinking"] == "step 1. step 2."
+  assert msg["thinking_blocks"][0]["signature"] == "CLAUDE_SIG_1"
+  assert (
+      msg["tool_calls"][0]["extra_content"]["google"]["thought_signature"]
+      == "TSIG_999"
+  )
+  assert parse_tool_arguments(reply.calls[0]) == {"path": "spec.pdf"}
+
+
+def test_multimodal_tool_result_translation_openai_and_anthropic() -> None:
+  png_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\nfake").decode()
+  img = ImageBlock(data_b64=png_b64, mime_type="image/png", label="sheet A101")
+  res1 = ToolResult(text="Rendered page 1", images=[img])
+  res2 = ToolResult(text="Read schedule text")
+
+  oai_msgs: list[dict[str, Any]] = [
+      {"role": "system", "content": "sys"},
+      {"role": "user", "content": "inspect"},
+      {
+          "role": "assistant",
+          "content": None,
+          "tool_calls": [
+              {
+                  "id": "c1",
+                  "type": "function",
+                  "function": {"name": "render_pdf_page", "arguments": "{}"},
+              },
+              {
+                  "id": "c2",
+                  "type": "function",
+                  "function": {"name": "read_file", "arguments": "{}"},
+              },
+          ],
+      },
+  ]
+  append_tool_results(oai_msgs, [("c1", res1), ("c2", res2)], api_style="openai")
+  assert oai_msgs[3]["role"] == "tool" and oai_msgs[3]["tool_call_id"] == "c1"
+  assert oai_msgs[4]["role"] == "tool" and oai_msgs[4]["tool_call_id"] == "c2"
+  assert oai_msgs[5]["role"] == "user" and oai_msgs[5]["_aegis_visual"] is True
+  assert oai_msgs[5]["content"][1]["image_url"]["url"].startswith(
+      "data:image/png;base64,"
+  )
+  wire_oai = build_openai_payload(
+      messages=oai_msgs,
+      tools=_sample_tools(),
+      spec=resolve_model_spec("gemini-4-neon"),
+      model_name="gemini-4-neon",
+      max_output_tokens=4096,
+  )
+  assert "_aegis_visual" not in wire_oai["messages"][5]
+
+  anth_msgs = oai_msgs[:3]
+  append_tool_results(
+      anth_msgs, [("c1", res1), ("c2", res2)], api_style="anthropic"
+  )
+  wire_anth = build_anthropic_payload(
+      messages=anth_msgs,
+      tools=_sample_tools(),
+      spec=resolve_model_spec("claude-opus-5-5"),
+      model_name="claude-opus-5-5",
+      max_output_tokens=4096,
+      effort="max",
+      tool_choice="required",
+  )
+  assert wire_anth["tool_choice"] == {"type": "auto"}
+  assert wire_anth["output_config"] == {"effort": "max"}
+  assert _count_cache_controls(wire_anth) <= 4
+  tool_user_turn = wire_anth["messages"][-1]
+  assert tool_user_turn["role"] == "user"
+  first_tr = tool_user_turn["content"][0]
+  assert first_tr["type"] == "tool_result"
+  assert any(
+      b.get("type") == "image" and b["source"]["data"] == png_b64
+      for b in first_tr["content"]
+  )
+
+
+# ---------------------------------------------------------------------------
+# 3. Streaming SSE, Retry (429 / Dropped Stream), 400 Remedy & Usage Frames
+# ---------------------------------------------------------------------------
+
+
+def test_llm_streaming_retries_dropped_stream_and_reports_usage() -> None:
+  async def _run() -> None:
+    attempts = {"n": 0}
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+      attempts["n"] += 1
+      if attempts["n"] == 1:
+        return httpx.Response(429, text="rate limited")
+      if attempts["n"] == 2:
+        partial_sse = (
+            'data: {"choices":[{"delta":{"content":"GARBAGE_PARTIAL"},'
+            '"finish_reason":null}]}\n\n'
+        )
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=partial_sse.encode(),
+        )
+      good_sse = (
+          'data: {"choices":[{"delta":{"content":"Verified "},"finish_reason":null}]}\n\n'
+          'data: {"choices":[{"delta":{"content":"answer."},"finish_reason":"stop"}]}\n\n'
+          'data: {"choices":[],"usage":{"prompt_tokens":1200,"completion_tokens":45,'
+          '"prompt_tokens_details":{"cached_tokens":900}}}\n\n'
+          "data: [DONE]\n\n"
+      )
+      return httpx.Response(
+          200,
+          headers={"content-type": "text/event-stream"},
+          content=good_sse.encode(),
+      )
+
+    cfg = HarnessConfig.from_env({
+        "MODEL_NAME": "gemini-4-neon",
+        "MODEL_BASE_URL": "http://mock.local/v1",
+        "MODEL_API_KEY": "test-proxy-token",
+    })
+    session = FakeSession()
+    client = LLMClient(
+        cfg,
+        transport=httpx.MockTransport(handler),
+        retry_waits=(0.01, 0.01, 0.01),
+    )
+    try:
+      reply = await client.complete(
+          messages=[{"role": "user", "content": "hi"}],
+          tools=None,
+          session=session,
+          phase="solve",
+          effort="xhigh",
+      )
+    finally:
+      await client.aclose()
+
+    assert attempts["n"] == 3
+    assert reply.text == "Verified answer."
+    assert session.usages == [("gemini-4-neon", 1200, 45, 900)]
+
+  asyncio.run(_run())
+
+
+def test_llm_400_remedy_switches_max_tokens_and_drops_effort() -> None:
+  async def _run() -> None:
+    seen_payloads: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+      body = json.loads(request.content.decode())
+      seen_payloads.append(body)
+      if "max_completion_tokens" in body:
+        return httpx.Response(
+            400, text="Unsupported parameter: max_completion_tokens"
+        )
+      if "reasoning_effort" in body:
+        return httpx.Response(400, text="Unknown parameter: reasoning_effort")
+      sse = (
+          'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}],'
+          '"usage":{"prompt_tokens":50,"completion_tokens":5}}\n\n'
+      )
+      return httpx.Response(
+          200,
+          headers={"content-type": "text/event-stream"},
+          content=sse.encode(),
+      )
+
+    cfg = HarnessConfig.from_env({
+        "MODEL_NAME": "gpt-oss-120b",
+        "MODEL_BASE_URL": "http://mock.local/v1",
+        "MODEL_API_KEY": "test-proxy-token",
+    })
+    client = LLMClient(
+        cfg,
+        transport=httpx.MockTransport(handler),
+        retry_waits=(0.01,),
+    )
+    try:
+      reply = await client.complete(
+          messages=[{"role": "user", "content": "hi"}],
+          tools=None,
+          session=FakeSession(),
+          effort="high",
+      )
+    finally:
+      await client.aclose()
+
+    assert reply.text == "ok"
+    assert len(seen_payloads) == 3
+    assert "max_tokens" in seen_payloads[-1]
+    assert "reasoning_effort" not in seen_payloads[-1]
+
+  asyncio.run(_run())
+
+
+# ---------------------------------------------------------------------------
+# 4. Hybrid MCP Mode Switching + Phase-0 Discovery + 401 Auth Recovery
+# ---------------------------------------------------------------------------
+
+
+def test_mcp_hybrid_direct_vs_catalog_and_sse_session_reuse() -> None:
+  async def _run() -> None:
+    seen_headers: list[dict[str, str]] = []
+
+    def make_http_handler(tool_count: int, auth_fail_tool: str | None = None):
+      async def http_handler(url, method, headers, body, timeout_sec):
+        seen_headers.append(dict(headers))
+        req = json.loads(body.decode())
+        m = req["method"]
+        rid = req.get("id")
+        if m == "initialize":
+          resp_body = json.dumps({
+              "jsonrpc": "2.0",
+              "id": rid,
+              "result": {"protocolVersion": "2025-06-18", "capabilities": {}},
+          })
+          sse = f"event: message\ndata: {resp_body}\n\n".encode()
+          return {
+              "status": 200,
+              "headers": {
+                  "Content-Type": "text/event-stream",
+                  "Mcp-Session-Id": "plebench-session-42",
+              },
+              "body": sse,
+              "truncated": False,
+          }
+        if m == "notifications/initialized":
+          return {"status": 202, "headers": {}, "body": b"", "truncated": False}
+        if m == "tools/list":
+          tools = [
+              {
+                  "name": "list_projects" if i == 0 else f"tool_{i}",
+                  "description": f"Tool number {i} for engineering world app",
+                  "inputSchema": {"type": "object", "properties": {}},
+              }
+              for i in range(tool_count)
+          ]
+          if auth_fail_tool:
+            tools.append({
+                "name": auth_fail_tool,
+                "description": "Protected inbox listing",
+                "inputSchema": {"type": "object", "properties": {}},
+            })
+          return {
+              "status": 200,
+              "headers": {"Content-Type": "application/json"},
+              "body": json.dumps(
+                  {"jsonrpc": "2.0", "id": rid, "result": {"tools": tools}}
+              ).encode(),
+              "truncated": False,
+          }
+        if m == "tools/call":
+          tname = req["params"]["name"]
+          if tname == auth_fail_tool:
+            return {
+                "status": 401,
+                "headers": {"Content-Type": "text/plain"},
+                "body": b"401 Unauthenticated: API key rejected",
+                "truncated": False,
+            }
+          return {
+              "status": 200,
+              "headers": {"Content-Type": "application/json"},
+              "body": json.dumps({
+                  "jsonrpc": "2.0",
+                  "id": rid,
+                  "result": {
+                      "content": [{"type": "text", "text": f"OK:{tname}"}]
+                  },
+              }).encode(),
+              "truncated": False,
+          }
+        raise AssertionError(f"unexpected MCP method {m}")
+
+      return http_handler
+
+    # Case A: Small server (<=64 tools & <=25KB) -> direct mode + Phase-0 401 recovery
+    sess_small = FakeSession(
+        mcp_servers=[{"name": "apps", "url": "http://127.0.0.1:8000/mcp/"}]
+    )
+    sess_small.http_handler = make_http_handler(3, auth_fail_tool="list_emails")
+    mgr_small = MCPManager(
+        sess_small, direct_max_tools=64, direct_max_bytes=25_000
+    )
+    await mgr_small.connect_all()
+    assert mgr_small.mode == "direct"
+    assert any(
+        t["function"]["name"] == "apps__list_projects"
+        for t in mgr_small.get_tool_definitions()
+    )
+    assert seen_headers[2].get("Mcp-Session-Id") == "plebench-session-42"
+    assert seen_headers[2].get("MCP-Protocol-Version") == "2025-06-18"
+
+    report = await mgr_small.run_world_discovery(enabled=True, is_trivial=False)
+    assert "OK:list_projects" in report
+    assert "Auth Warnings" in report
+    assert "401" in report
+
+    # Case B: Large server (80 tools > 64) -> catalog mode (`mcp_find`, `mcp_call`)
+    sess_big = FakeSession(
+        mcp_servers=[{"name": "world", "url": "http://127.0.0.1:8000/mcp/"}]
+    )
+    sess_big.http_handler = make_http_handler(80)
+    mgr_big = MCPManager(sess_big, direct_max_tools=64, direct_max_bytes=25_000)
+    await mgr_big.connect_all()
+    assert mgr_big.mode == "catalog"
+    names = [t["function"]["name"] for t in mgr_big.get_tool_definitions()]
+    assert names == ["mcp_find", "mcp_call"]
+    assert "world__list_projects" in mgr_big.find_tools("list_projects")
+    out_text, _imgs, is_err = await mgr_big.execute_mcp_tool(
+        "mcp_call", {"name": "world__list_projects", "arguments": {}}
+    )
+    assert not is_err and out_text == "OK:list_projects"
+
+  asyncio.run(_run())
+
+
+# ---------------------------------------------------------------------------
+# 5. Two-Stage Proactive Compaction & Emergency Fallback
+# ---------------------------------------------------------------------------
+
+
+def test_two_stage_compaction_preserves_ledger_and_recent_turns() -> None:
+  async def _run() -> None:
+    ledger = ConstraintLedger(
+        raw_plan="Deliver /app/output/submission.zip; G-gate: drift <= 4.0 in."
+    )
+    cm = ContextManager(
+        compact_at_tokens=500,
+        keep_recent_results=2,
+        keep_recent_visuals=1,
+        ledger=ledger,
+    )
+    big_out = "X" * 3000
+    png_b64 = base64.b64encode(b"fake_png").decode()
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "Solve structural task"},
+    ]
+    for i in range(6):
+      messages.append({
+          "role": "assistant",
+          "content": f"Step {i}",
+          "thinking_blocks": [
+              {"type": "thinking", "thinking": f"t{i}", "signature": f"s{i}"}
+          ],
+          "tool_calls": [{
+              "id": f"c{i}",
+              "type": "function",
+              "function": {"name": "read_file", "arguments": "{}"},
+          }],
+      })
+      messages.append({
+          "role": "tool",
+          "tool_call_id": f"c{i}",
+          "content": f"step{i}:" + big_out,
+      })
+      if i in (0, 5):
+        messages.append({
+            "role": "user",
+            "_aegis_visual": True,
+            "content": [
+                {"type": "text", "text": f"[Visual inspection: page {i}]"},
+                {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:image/png;base64,{png_b64}"},
+                },
+            ],
+        })
+
+    did_s1, trimmed = cm.stage1_trim(messages, force=False)
+    assert did_s1 and trimmed >= 4
+    assert "trimmed to save context" in messages[3]["content"]
+    assert "pruned to save context" in messages[4]["content"]
+    assert big_out in messages[-2]["content"]
+    assert isinstance(messages[-1]["content"], list)
+
+    def summary_handler(_req: httpx.Request) -> httpx.Response:
+      sse = (
+          'data: {"choices":[{"delta":{"content":"Verified drift=3.2 in; wrote v1."},'
+          '"finish_reason":"stop"}],"usage":{"prompt_tokens":400,"completion_tokens":30}}\n\n'
+      )
+      return httpx.Response(
+          200,
+          headers={"content-type": "text/event-stream"},
+          content=sse.encode(),
+      )
+
+    cfg = HarnessConfig.from_env(
+        {"MODEL_NAME": "claude-opus-5-5", "MODEL_BASE_URL": "http://mock.local/v1"}
+    )
+    llm = LLMClient(cfg, transport=httpx.MockTransport(summary_handler))
+    try:
+      did_s2, replaced = await cm.stage2_summarize(messages, llm, FakeSession())
+    finally:
+      await llm.aclose()
+
+    assert did_s2 and replaced > 0
+    assert messages[1]["_aegis_compacted"] is True
+    assert "Solve structural task" in messages[1]["content"]
+    assert "Verified drift=3.2 in" in messages[1]["content"]
+    assert "G-gate: drift <= 4.0 in." in messages[1]["content"]
+    # Kept turn immediately after merged user message must be assistant (zero consecutive user turns!)
+    assert messages[2]["role"] == "assistant"
+    assert not any(
+        messages[i]["role"] == "user" and messages[i + 1]["role"] == "user"
+        for i in range(len(messages) - 1)
+    )
+
+    assert (
+        cm.emergency_cut_unread(
+            messages, context_window=2000, output_ceiling=512
+        )
+        is True
+    )
+    assert len(messages[-2]["content"]) < len(big_out)
+
+    # Error-path regression: stage2_summarize must catch asyncio.TimeoutError without NameError
+    class _TimeoutLLM:
+      async def complete(self, **_kwargs: Any) -> Any:
+        raise asyncio.TimeoutError("simulated timeout")
+
+    long_msgs = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "task"},
+    ] + [
+        {"role": "assistant" if i % 2 == 0 else "user", "content": f"m{i}"}
+        for i in range(12)
+    ]
+    ok, rep = await cm.stage2_summarize(long_msgs, _TimeoutLLM(), FakeSession())  # type: ignore[arg-type]
+    assert ok is False and rep == 0
+
+  asyncio.run(_run())
+
+
+def test_anthropic_usage_sums_cache_tokens_and_mutating_verb_boundaries() -> None:
+  # Anthropic usage regression: input_tokens excludes cache_read + cache_creation
+  r = Reply()
+  r.update_usage({
+      "input_tokens": 200,
+      "cache_read_input_tokens": 800,
+      "cache_creation_input_tokens": 100,
+      "output_tokens": 50,
+  })
+  assert r.input_tokens == 1100
+  assert r.cache_read_tokens == 800
+  assert r.output_tokens == 50
+  tel = TokenTelemetry(resolve_model_spec("claude-opus-5-5"))
+  tel.record("solve", r.input_tokens, r.output_tokens, r.cache_read_tokens)
+  assert tel.total.input_tokens == 1100
+  assert tel.total.cache_read_tokens == 800
+
+  # Token-boundary mutating MCP verb check
+  for benign in (
+      "apps__get_settings",
+      "apps__list_posts",
+      "apps__get_address",
+      "apps__get_dataset",
+      "apps__get_input",
+      "apps__read_output",
+  ):
+    assert is_mutating_tool_name(benign) is False, f"false positive on {benign}"
+  for mutating in (
+      "apps__create_work_package",
+      "apps__updateIssue",
+      "apps__post_comment",
+      "apps__delete_file",
+      "apps__set_status",
+      "apps__add_comment",
+  ):
+    assert is_mutating_tool_name(mutating) is True, f"missed mutating {mutating}"
+
+
+# ---------------------------------------------------------------------------
+# 6. Orchestrator: Trivial Fast-Path, 4-Phase Workflow & Clean Cancel (<10s)
+# ---------------------------------------------------------------------------
+
+
+def test_trivial_task_detection() -> None:
+  assert is_trivial_task("Create a file named `hello.txt` in `/app` whose content is HELLO. Reply done.", 0) is True
+  assert is_trivial_task("The task's MCP server `apps` has a tool named `secret_word`. Call it and create `mcp.txt`.", 0) is True
+  assert is_trivial_task("Create /app/hello.txt with HELLO", 10) is False  # >5 workspace files
+  assert is_trivial_task("Inspect floor.dxf and summarize", 1) is False
+  assert is_trivial_task("Follow instructions in task.md", 1) is False
+  assert _is_pass_verdict("") is False
+  assert _is_pass_verdict("   ") is False
+  assert _is_pass_verdict("PASS") is True
+  assert _is_pass_verdict("**PASS.**") is True
+  assert _is_pass_verdict("[CRITICAL G-GATE] Missing file") is False
+
+
+def test_cross_provider_regressions_threshold_413_mcp_and_stream_call_idx() -> None:
+  # 1. Gemini 1M context window must NOT inflate 180k compact_at to 262k
+  cm = ContextManager(compact_at_tokens=180_000)
+  assert cm.compact_threshold(1_048_576, 32_000) == 180_000
+
+  # 2. Image byte budget prunes oldest images over cap
+  big_b64 = "A" * 1000
+  img_msgs: list[dict[str, Any]] = [
+      {"role": "system", "content": "s"},
+      {"role": "assistant", "content": "a"},
+      {
+          "role": "user",
+          "_aegis_visual": True,
+          "content": [
+              {"type": "text", "text": "[Visual inspection: old]"},
+              {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{big_b64}"}},
+          ],
+      },
+      {"role": "assistant", "content": "a2"},
+      {
+          "role": "user",
+          "_aegis_visual": True,
+          "content": [
+              {"type": "text", "text": "[Visual inspection: new]"},
+              {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{big_b64}"}},
+          ],
+      },
+  ]
+  assert cm.enforce_image_byte_budget(img_msgs, max_b64_bytes=1200) == 1
+  assert isinstance(img_msgs[2]["content"], str)
+  assert isinstance(img_msgs[4]["content"], list)
+
+  # 3. Nested extra_body thinking_budget stripped on Gemini 4
+  p = build_openai_payload(
+      messages=[{"role": "user", "content": "hi"}],
+      tools=None,
+      spec=resolve_model_spec("gemini-4-neon"),
+      model_name="gemini-4-neon",
+      max_output_tokens=4096,
+      extra_params={"extra_body": {"google": {"thinking_config": {"thinking_budget": 1024}}}},
+  )
+  assert "thinking_budget" not in p["extra_body"]["google"]["thinking_config"]
+
+  # 4. Parallel tool calls with colliding index allocate distinct keys
+  r = Reply()
+  r.add_call_delta({"index": 0, "id": "id_a", "function": {"name": "read_file", "arguments": "{}"}})
+  r.add_call_delta({"index": 0, "id": "id_b", "function": {"name": "bash", "arguments": "{}"}})
+  assert len(r.calls) == 2
+  assert {c["id"] for c in r.calls.values()} == {"id_a", "id_b"}
+
+  # 5. MCP structuredContent, annotations.readOnlyHint, and SVG rejection
+  text, imgs, is_err = _format_mcp_result(
+      {"content": [], "structuredContent": {"queue_id": 42, "status": "approved"}}
+  )
+  assert not is_err and '"queue_id": 42' in text and imgs == []
+  svg_text, svg_imgs, _ = _format_mcp_result(
+      {"content": [{"type": "image", "mimeType": "image/svg+xml", "data": "PHN2Zz4="}]}
+  )
+  assert "omitted" in svg_text and svg_imgs == []
+  assert is_tool_read_only({"name": "create_view", "annotations": {"readOnlyHint": True}}) is True
+  assert is_tool_read_only({"name": "get_state", "annotations": {"readOnlyHint": False}}) is False
+
+  # 6. HTTP 413 routes into on_context_full remedy
+  async def _test_413() -> None:
+    calls = {"n": 0, "compacted": 0}
+
+    def handler(_req: httpx.Request) -> httpx.Response:
+      calls["n"] += 1
+      if calls["n"] == 1:
+        return httpx.Response(413, text="payload too large")
+      sse = (
+          'data: {"choices":[{"delta":{"content":"recovered"},"finish_reason":"stop"}],'
+          '"usage":{"prompt_tokens":10,"completion_tokens":2}}\n\n'
+          "data: [DONE]\n\n"
+      )
+      return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse.encode())
+
+    async def on_full(_err: str) -> bool:
+      calls["compacted"] += 1
+      return True
+
+    cfg = HarnessConfig.from_env({"MODEL_NAME": "gemini-4-neon", "MODEL_BASE_URL": "http://mock.local/v1"})
+    llm = LLMClient(cfg, transport=httpx.MockTransport(handler))
+    try:
+      rep = await llm.complete(
+          messages=[{"role": "user", "content": "hi"}],
+          tools=None,
+          session=FakeSession(),
+          on_context_full=on_full,
+      )
+    finally:
+      await llm.aclose()
+    assert rep.text == "recovered" and calls["compacted"] == 1
+
+  asyncio.run(_test_413())
+
+
+def test_orchestrator_four_phase_intake_worker_verifier_fix_flow() -> None:
+  async def _run() -> None:
+    turn_scripts = [
+        {
+            "content": (
+                "## Plan\n- Deliverable: /app/report.txt\n"
+                "- G-gate: include VERIFIED_OK"
+            )
+        },
+        {
+            "tool_calls": [{
+                "id": "w1",
+                "name": "write_file",
+                "arguments": json.dumps(
+                    {"path": "/app/report.txt", "content": "DRAFT"}
+                ),
+            }]
+        },
+        {"content": "Wrote /app/report.txt with draft calculation."},
+        {
+            "content": (
+                "[CRITICAL G-GATE] /app/report.txt is missing VERIFIED_OK."
+            )
+        },
+        {
+            "tool_calls": [{
+                "id": "w2",
+                "name": "write_file",
+                "arguments": json.dumps(
+                    {"path": "/app/report.txt", "content": "VERIFIED_OK"}
+                ),
+            }]
+        },
+        {"content": "Updated /app/report.txt with VERIFIED_OK."},
+        {"content": "PASS"},
+    ]
+    seen_requests: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+      req_json = json.loads(request.content.decode())
+      seen_requests.append(req_json)
+      script = turn_scripts.pop(0)
+      if "tool_calls" in script:
+        delta = {
+            "tool_calls": [
+                {
+                    "index": idx,
+                    "id": tc["id"],
+                    "type": "function",
+                    "function": {
+                        "name": tc["name"],
+                        "arguments": tc["arguments"],
+                    },
+                }
+                for idx, tc in enumerate(script["tool_calls"])
+            ]
+        }
+        finish = "tool_calls"
+      else:
+        delta = {"content": script["content"]}
+        finish = "stop"
+      sse = (
+          f"data: {json.dumps({'choices': [{'delta': delta, 'finish_reason': finish}], 'usage': {'prompt_tokens': 100, 'completion_tokens': 20}})}\n\n"
+          "data: [DONE]\n\n"
+      )
+      return httpx.Response(
+          200,
+          headers={"content-type": "text/event-stream"},
+          content=sse.encode(),
+      )
+
+    cfg = HarnessConfig.from_env({
+        "MODEL_NAME": "gemini-4-neon",
+        "MODEL_BASE_URL": "http://mock.local/v1",
+        "MODEL_API_KEY": "test-proxy-token",
+        "AEGIS_ENABLE_VERIFIER": "1",
+        "AEGIS_ENABLE_EFFORT_ROUTING": "1",
+    })
+    session = FakeSession(
+        instruction=(
+            "Design structural steel diaphragm and deliver /app/report.txt "
+            "satisfying ASCE 7-22 hard G-gate requirements. "
+            + ("engineering specification details " * 20)
+        ),
+        time_left_sec=3600.0,
+    )
+    llm = LLMClient(cfg, transport=httpx.MockTransport(handler))
+    orch = AegisOrchestrator(session, cfg, llm=llm)
+    final = await orch.run()
+    await llm.aclose()
+
+    assert "VERIFIED_OK" in final
+    assert session.files["/app/report.txt"] == b"VERIFIED_OK"
+    assert len(seen_requests) == 7
+    intake_tools = {t["function"]["name"] for t in seen_requests[0]["tools"]}
+    assert "write_file" not in intake_tools
+    assert seen_requests[0]["reasoning_effort"] == "medium"
+    worker_tools = {t["function"]["name"] for t in seen_requests[1]["tools"]}
+    assert "write_file" in worker_tools
+    assert seen_requests[1]["reasoning_effort"] == "xhigh"
+    verifier_req = seen_requests[3]
+    assert len(verifier_req["messages"]) == 2
+    verifier_tools = {t["function"]["name"] for t in verifier_req["tools"]}
+    assert "write_file" not in verifier_tools
+
+  asyncio.run(_run())
+
+
+def test_cancel_emits_done_within_10s_and_inflight_semaphore() -> None:
+  """Verifies WebSocket `cancel` emits `done` promptly and Session caps 8 in-flight."""
+
+  async def _run() -> None:
+    class FakeWS:
+      def __init__(self) -> None:
+        self.incoming: asyncio.Queue[str | None] = asyncio.Queue()
+        self.sent: list[dict[str, Any]] = []
+
+      async def recv(self) -> str:
+        item = await self.incoming.get()
+        assert item is not None
+        return item
+
+      async def send(self, frame: str) -> None:
+        self.sent.append(json.loads(frame))
+
+      def __aiter__(self):
+        return self
+
+      async def __anext__(self) -> str:
+        item = await self.incoming.get()
+        if item is None:
+          raise StopAsyncIteration
+        return item
+
+    # Check 8-in-flight semaphore on taskbridge.Session
+    s_check = taskbridge.Session(FakeWS(), {"type": "task", "instruction": "x"})
+    assert getattr(s_check, "_inflight")._value == 8
+
+    ws = FakeWS()
+    await ws.incoming.put(
+        json.dumps({
+            "type": "task",
+            "instruction": "Long cooling plant analysis " + ("x" * 500),
+            "workdir": "/app",
+            "limits": {"agent_timeout_sec": 3600},
+            "mcp_servers": [],
+        })
+    )
+
+    started = asyncio.Event()
+
+    async def slow_handler(session: taskbridge.Session) -> str:
+      session.final_message = "Partial verified deliverable checkpoint saved."
+      started.set()
+      await asyncio.sleep(60)
+      return "never reached"
+
+    t0 = asyncio.get_running_loop().time()
+    session_task = asyncio.create_task(taskbridge._session(ws, slow_handler))
+    await started.wait()
+    await ws.incoming.put(json.dumps({"type": "cancel", "reason": "timeout"}))
+    await asyncio.wait_for(session_task, timeout=5.0)
+    elapsed = asyncio.get_running_loop().time() - t0
+
+    assert elapsed < 4.0
+    done_frames = [m for m in ws.sent if m.get("type") == "done"]
+    assert len(done_frames) == 1
+    assert (
+        done_frames[0]["final_message"]
+        == "Partial verified deliverable checkpoint saved."
+    )
+
+  asyncio.run(_run())

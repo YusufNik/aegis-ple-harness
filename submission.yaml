@@ -12,10 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-name: my-harness
-model_api: google-cloud/claude-opus-5-5
+name: aegis-ple
+model_api: google-cloud/gemini-4-neon
 install: >-
-  npm ci --prefix {src} --no-fund --no-audit
-  && uv venv --python 3.12 /opt/harness/venv
+  uv venv --python 3.12 /opt/harness/venv
   && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
 serve: /opt/harness/venv/bin/python {src}/serve.py
+env:
+  AEGIS_ENABLE_MCP_BOOTSTRAP: "1"
+  AEGIS_ENABLE_ENG_TOOLS: "1"
+  AEGIS_ENABLE_VERIFIER: "1"
+  AEGIS_ENABLE_EFFORT_ROUTING: "1"

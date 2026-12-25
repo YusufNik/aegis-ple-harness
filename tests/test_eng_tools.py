@@ -1,0 +1,1117 @@
+"""End-to-end pytest suite for AEGIS-PLE workspace & engineering tools.
+
+Exercises every tool in ``aegis.tools`` against real synthetic PDF, PNG, XLSX,
+DOCX, DXF, IFC4, and ZIP files using a duck-typed mock ``TaskSession`` backed
+by a temporary workspace directory.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import io
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import zipfile
+from pathlib import Path
+from typing import Any
+
+import docx
+import ezdxf
+import pymupdf
+import ifcopenshell
+import ifcopenshell.api
+import openpyxl
+import pytest
+from PIL import Image
+
+from aegis.tools import (
+    ImageBlock,
+    ToolContext,
+    ToolResult,
+    execute_tool,
+    get_tool_definitions,
+)
+from aegis.tools import workspace as ws_mod
+
+
+# ---------------------------------------------------------------------------
+# Mock TaskSession matching taskbridge.Session protocol
+# ---------------------------------------------------------------------------
+
+
+class MockTaskSession:
+    def __init__(
+        self,
+        workdir: Path,
+        *,
+        remaining_sec: float | None = 3600.0,
+        simulate_10mb_limit: bool = False,
+        exec_output_limit: int = 100 * 1024,
+    ) -> None:
+        self.instruction = "Synthetic engineering test task"
+        self.workdir = str(workdir)
+        self.limits: dict[str, Any] = {"agent_timeout_sec": 3600}
+        self.mcp_servers: list[dict[str, Any]] = []
+        self.final_message = ""
+        self._remaining_sec = remaining_sec
+        self._simulate_10mb_limit = simulate_10mb_limit
+        self._exec_output_limit = exec_output_limit
+        self.exec_calls: list[tuple[str, int]] = []
+        self.write_calls: list[tuple[str, int, bool]] = []
+
+    def time_left(self) -> float | None:
+        return self._remaining_sec
+
+    async def exec(self, command: str, timeout_sec: int = 120) -> dict[str, Any]:
+        self.exec_calls.append((command, timeout_sec))
+        proc = subprocess.run(
+            ["bash", "-c", command],
+            cwd=self.workdir,
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+            check=False,
+        )
+        raw_out = proc.stdout + proc.stderr
+        truncated = len(raw_out) > self._exec_output_limit
+        if truncated:
+            raw_out = raw_out[: self._exec_output_limit]
+        return {
+            "ok": True,
+            "exit_code": proc.returncode,
+            "output": raw_out,
+            "truncated": truncated,
+            "timed_out": False,
+        }
+
+    async def read_file(self, path: str) -> bytes:
+        p = Path(path) if os.path.isabs(path) else Path(self.workdir) / path
+        if not p.exists():
+            raise FileNotFoundError(f"No such file: {path}")
+        data = p.read_bytes()
+        if self._simulate_10mb_limit:
+            raise RuntimeError(
+                f"{path} is {len(data)} bytes, over the 10 MB a read returns; read it in parts"
+            )
+        return data
+
+    async def write_file(
+        self, path: str, data: bytes | str, append: bool = False
+    ) -> int:
+        p = Path(path) if os.path.isabs(path) else Path(self.workdir) / path
+        p.parent.mkdir(parents=True, exist_ok=True)
+        raw = data.encode("utf-8") if isinstance(data, str) else bytes(data)
+        self.write_calls.append((str(p), len(raw), append))
+        mode = "ab" if append else "wb"
+        with open(p, mode) as fh:
+            fh.write(raw)
+        return p.stat().st_size
+
+    async def http(
+        self,
+        url: str,
+        method: str = "POST",
+        headers: dict[str, str] | None = None,
+        body: bytes = b"",
+        timeout_sec: int = 120,
+    ) -> dict[str, Any]:
+        return {"status": 200, "headers": {}, "body": b"", "truncated": False}
+
+    async def log(self, text: str) -> None:
+        return None
+
+    async def usage(
+        self,
+        model: str,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        cache_read_tokens: int = 0,
+    ) -> None:
+        return None
+
+
+@pytest.fixture
+def env(tmp_path: Path) -> tuple[MockTaskSession, ToolContext, Path, Path]:
+    workdir = tmp_path / "work"
+    scratch = tmp_path / "scratch"
+    workdir.mkdir()
+    scratch.mkdir()
+    session = MockTaskSession(workdir)
+    ctx = ToolContext(
+        session=session,
+        workdir=str(workdir),
+        finish_margin_sec=180.0,
+        read_only=False,
+        max_text_chars=30_000,
+        scratch_dir=str(scratch),
+    )
+    return session, ctx, workdir, scratch
+
+
+# ---------------------------------------------------------------------------
+# 1. Registry, contract, read-only & cancellation tests
+# ---------------------------------------------------------------------------
+
+
+def test_tool_definitions_contract() -> None:
+    all_defs = get_tool_definitions(enable_eng_tools=True, read_only=False)
+    names = [d["function"]["name"] for d in all_defs]
+    assert len(names) == len(set(names))
+    assert set(names) == {
+        "bash",
+        "read_file",
+        "write_file",
+        "edit_file",
+        "list_files",
+        "inspect_pdf",
+        "render_pdf_page",
+        "extract_drawing_text",
+        "audit_ifc",
+        "audit_dxf",
+        "audit_xlsx",
+        "audit_docx",
+        "audit_zip",
+        "verify_units_math",
+    }
+    for n in names:
+        assert n != "web_search"
+        assert len(n) <= 64
+        assert re.match(r"^[A-Za-z0-9_-]+$", n)
+
+    core_only = [d["function"]["name"] for d in get_tool_definitions(enable_eng_tools=False)]
+    assert set(core_only) == {"bash", "read_file", "write_file", "edit_file", "list_files"}
+
+    ro_defs = [
+        d["function"]["name"] for d in get_tool_definitions(enable_eng_tools=True, read_only=True)
+    ]
+    assert "write_file" not in ro_defs
+    assert "edit_file" not in ro_defs
+    assert "audit_ifc" in ro_defs
+    assert "inspect_pdf" in ro_defs
+
+
+def test_read_only_and_error_handling_and_cancellation(env: Any) -> None:
+    session, ctx, _, _ = env
+    ro_ctx = ToolContext(
+        session=session,
+        workdir=ctx.workdir,
+        read_only=True,
+        scratch_dir=ctx.scratch_dir,
+    )
+
+    # Read-only blocks write_file and edit_file
+    r_w = asyncio.run(execute_tool("write_file", {"path": "a.txt", "content": "x"}, ro_ctx))
+    assert r_w.is_error and "read-only" in r_w.text
+    r_e = asyncio.run(
+        execute_tool("edit_file", {"path": "a.txt", "old_text": "a", "new_text": "b"}, ro_ctx)
+    )
+    assert r_e.is_error and "read-only" in r_e.text
+
+    # Unknown tool & missing file return is_error=True (never raise)
+    r_unk = asyncio.run(execute_tool("nonexistent_tool", {}, ctx))
+    assert r_unk.is_error
+    r_missing = asyncio.run(execute_tool("read_file", {"path": "does_not_exist.txt"}, ctx))
+    assert r_missing.is_error
+
+    # Cancellation MUST propagate!
+    async def _raise_asyncio_cancel(*_args: Any, **_kwargs: Any) -> bytes:
+        raise asyncio.CancelledError()
+
+    session.read_file = _raise_asyncio_cancel  # type: ignore[method-assign]
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(execute_tool("read_file", {"path": "x.txt"}, ctx))
+
+    # taskbridge.Cancelled MUST also propagate if importable
+    repo_root = str(Path(__file__).resolve().parents[1])
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    import taskbridge  # noqa: E402
+
+    async def _raise_tb_cancel(*_args: Any, **_kwargs: Any) -> bytes:
+        raise taskbridge.Cancelled("timeout")
+
+    session.read_file = _raise_tb_cancel  # type: ignore[method-assign]
+    with pytest.raises(taskbridge.Cancelled):
+        asyncio.run(execute_tool("read_file", {"path": "x.txt"}, ctx))
+
+
+# ---------------------------------------------------------------------------
+# 2. Workspace tools: bash, read_file, write_file, edit_file, list_files
+# ---------------------------------------------------------------------------
+
+
+def test_workspace_core_tools(env: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    session, ctx, workdir, _ = env
+
+    # bash deadline capping: time_left=250, finish_margin=180 -> max 70s even if 600 requested
+    session._remaining_sec = 250.0
+    res_bash = asyncio.run(
+        execute_tool("bash", {"command": "echo hello_aegis", "timeout_sec": 600}, ctx)
+    )
+    assert not res_bash.is_error
+    assert "hello_aegis" in res_bash.text
+    assert session.exec_calls[-1][1] == 70
+    assert res_bash.metadata["timeout_sec"] == 70
+
+    # write_file with chunked splitting (monkeypatch chunk size to 16 bytes for fast test)
+    monkeypatch.setattr(ws_mod, "MAX_WRITE_CHUNK_BYTES", 16)
+    res_w = asyncio.run(
+        execute_tool(
+            "write_file",
+            {"path": "notes/calc.txt", "content": "line1\nline2\nline3\nline4\nline5\n"},
+            ctx,
+        )
+    )
+    assert not res_w.is_error
+    assert res_w.metadata["chunks"] >= 2
+
+    # write_file append
+    res_wa = asyncio.run(
+        execute_tool(
+            "write_file",
+            {"path": "notes/calc.txt", "content": "line6\n", "append": True},
+            ctx,
+        )
+    )
+    assert not res_wa.is_error
+
+    # read_file paged text with line numbers
+    res_r = asyncio.run(
+        execute_tool("read_file", {"path": "notes/calc.txt", "offset": 2, "limit": 3}, ctx)
+    )
+    assert not res_r.is_error
+    assert "     2| line2" in res_r.text
+    assert "     4| line4" in res_r.text
+    assert "more lines" in res_r.text
+
+    # edit_file unique replacement
+    res_ed = asyncio.run(
+        execute_tool(
+            "edit_file",
+            {"path": "notes/calc.txt", "old_text": "line3", "new_text": "LINE_THREE"},
+            ctx,
+        )
+    )
+    assert not res_ed.is_error
+    assert "LINE_THREE" in (workdir / "notes" / "calc.txt").read_text()
+
+    # edit_file ambiguous match rejected unless replace_all=True
+    (workdir / "dup.txt").write_text("foo\nbar\nfoo\n")
+    res_amb = asyncio.run(
+        execute_tool("edit_file", {"path": "dup.txt", "old_text": "foo", "new_text": "baz"}, ctx)
+    )
+    assert res_amb.is_error and "matched 2 times" in res_amb.text
+    res_all = asyncio.run(
+        execute_tool(
+            "edit_file",
+            {"path": "dup.txt", "old_text": "foo", "new_text": "baz", "replace_all": True},
+            ctx,
+        )
+    )
+    assert not res_all.is_error
+    assert (workdir / "dup.txt").read_text() == "baz\nbar\nbaz\n"
+
+    # list_files inventory
+    res_ls = asyncio.run(execute_tool("list_files", {"path": ".", "pattern": "*.txt"}, ctx))
+    assert not res_ls.is_error
+    assert "notes/calc.txt" in res_ls.text
+    assert "dup.txt" in res_ls.text
+
+    # read_file on large PNG triggers auto-resize & returns native VLM ImageBlock
+    huge_img = Image.new("RGB", (2600, 1400), color=(240, 245, 250))
+    img_path = workdir / "plan.png"
+    huge_img.save(img_path, format="PNG")
+    res_img = asyncio.run(execute_tool("read_file", {"path": "plan.png"}, ctx))
+    assert not res_img.is_error
+    assert len(res_img.images) == 1
+    assert isinstance(res_img.images[0], ImageBlock)
+    assert res_img.metadata["resized"] is True
+    assert max(res_img.metadata["width"], res_img.metadata["height"]) <= 2048
+    assert len(base64.b64decode(res_img.images[0].data_b64)) <= 4 * 1024 * 1024
+
+    # Chunked >10 MB fallback test under realistic 100 KB exec stdout cap
+    session._simulate_10mb_limit = True
+    big_payload = os.urandom(150 * 1024)  # 150 KiB -> requires 3 chunks of <= 64 KiB (<100 KB b64)
+    (workdir / "large.bin").write_bytes(big_payload)
+    fetched, _ = asyncio.run(ws_mod.fetch_file_bytes(ctx, "large.bin"))
+    assert fetched == big_payload
+
+    # Truncated exec output during chunked read MUST raise instead of silently corrupting
+    session._exec_output_limit = 1024  # force truncation on 64 KiB chunk
+    res_trunc = asyncio.run(execute_tool("read_file", {"path": "large.bin"}, ctx))
+    assert res_trunc.is_error and "truncated" in res_trunc.text.lower()
+    session._exec_output_limit = 100 * 1024
+
+
+# ---------------------------------------------------------------------------
+# 3. PDF & Vision tools: inspect_pdf, render_pdf_page, extract_drawing_text
+# ---------------------------------------------------------------------------
+
+
+def _make_synthetic_pdf(dest: Path) -> None:
+    doc = pymupdf.open()
+    # Page 1: Schedule table + engineering notes
+    p1 = doc.new_page(width=612, height=792)
+    p1.insert_text((72, 72), "PANELBOARD SCHEDULE - DATA HALL A", fontsize=14)
+    p1.insert_text((72, 100), "Voltage: 480Y/277V 3-Phase 4-Wire", fontsize=11)
+    # Draw crisp bordered table for pdfplumber
+    x_cols = [72, 200, 320, 440]
+    y_rows = [140, 170, 200, 230]
+    for y in y_rows:
+        p1.draw_line((x_cols[0], y), (x_cols[-1], y))
+    for x in x_cols:
+        p1.draw_line((x, y_rows[0]), (x, y_rows[-1]))
+    table_data = [
+        ["Circuit", "Load_kVA", "Breaker_A"],
+        ["CKT-1", "45.0", "100A"],
+        ["CKT-2", "62.5", "125A"],
+    ]
+    for r_i, row in enumerate(table_data):
+        for c_i, val in enumerate(row):
+            p1.insert_text((x_cols[c_i] + 8, y_rows[r_i] + 20), val, fontsize=10)
+
+    # Page 2: Device floorplan with vector tags for takeoff counting
+    p2 = doc.new_page(width=792, height=612)
+    p2.insert_text((60, 50), "SHEET E-201 LIFE SAFETY & SECURITY DEVICE PLAN", fontsize=13)
+    for idx, (x, y) in enumerate([(120, 160), (280, 160), (440, 160)], start=1):
+        p2.insert_text((x, y), f"SD-0{idx}", fontsize=10)
+    for idx, (x, y) in enumerate([(180, 340), (360, 340)], start=1):
+        p2.insert_text((x, y), f"CR-0{idx}", fontsize=10)
+
+    doc.set_toc([[1, "Panelboard Schedule", 1], [1, "Device Plan E-201", 2]])
+    doc.save(str(dest))
+    doc.close()
+
+
+def test_pdf_and_vision_tools(env: Any) -> None:
+    _, ctx, workdir, scratch = env
+    pdf_path = workdir / "drawings.pdf"
+    _make_synthetic_pdf(pdf_path)
+
+    # inspect_pdf with regex search & table extraction
+    res_insp = asyncio.run(
+        execute_tool(
+            "inspect_pdf",
+            {
+                "path": "drawings.pdf",
+                "pages": [1, 2],
+                "search_regex": r"480Y/277V|SD-0\d",
+                "extract_tables": True,
+            },
+            ctx,
+        )
+    )
+    assert not res_insp.is_error
+    data = json.loads(res_insp.text)
+    assert data["page_count"] == 2
+    assert len(data["toc"]) == 2
+    assert data["search_match_count"] == 4  # 480Y/277V + 3 SD-0x
+    p1_tables = data["pages_inspected"][0].get("tables", [])
+    assert len(p1_tables) >= 1
+    flat_cells = " ".join(" ".join(r) for r in p1_tables[0])
+    assert "CKT-1" in flat_cells and "62.5" in flat_cells
+
+    # render_pdf_page with high-DPI normalized crop
+    res_rend = asyncio.run(
+        execute_tool(
+            "render_pdf_page",
+            {"path": "drawings.pdf", "page": 1, "dpi": 240, "crop": [0.0, 0.0, 0.8, 0.4]},
+            ctx,
+        )
+    )
+    assert not res_rend.is_error
+    assert len(res_rend.images) == 1
+    assert res_rend.images[0].mime_type in ("image/png", "image/jpeg")
+    r_meta = json.loads(res_rend.text)
+    assert r_meta["dpi"] == 240 and r_meta["crop"] == [0.0, 0.0, 0.8, 0.4]
+
+    # extract_drawing_text: vector symbol takeoff counts
+    res_vec = asyncio.run(
+        execute_tool(
+            "extract_drawing_text",
+            {"path": "drawings.pdf", "page": 2, "symbol_regex": r"\b(?:SD|CR)-\d+\b"},
+            ctx,
+        )
+    )
+    assert not res_vec.is_error
+    vdata = json.loads(res_vec.text)
+    assert vdata["total_symbol_matches"] == 5
+    assert sum(v for k, v in vdata["symbol_counts"].items() if k.startswith("SD-")) == 3
+    assert sum(v for k, v in vdata["symbol_counts"].items() if k.startswith("CR-")) == 2
+
+    # extract_drawing_text on raster PNG drawing: 2x2 grid overview + tiles + single tile_index
+    raster_path = workdir / "sheet_e101.png"
+    Image.new("RGB", (800, 600), color=(255, 255, 255)).save(raster_path, format="PNG")
+    res_grid = asyncio.run(
+        execute_tool(
+            "extract_drawing_text",
+            {"path": "sheet_e101.png", "grid_rows": 2, "grid_cols": 2},
+            ctx,
+        )
+    )
+    assert not res_grid.is_error
+    # 1 overview + 4 tiles
+    assert len(res_grid.images) == 5
+
+    res_tile = asyncio.run(
+        execute_tool(
+            "extract_drawing_text",
+            {"path": "sheet_e101.png", "grid_rows": 3, "grid_cols": 3, "tile_index": 5},
+            ctx,
+        )
+    )
+    assert not res_tile.is_error
+    assert len(res_tile.images) == 1
+    assert json.loads(res_tile.text)["attached_tile"]["tile_id"] == "R2C2"
+
+    # Zero leaked temp files in scratch dir
+    assert list(scratch.iterdir()) == []
+
+
+# ---------------------------------------------------------------------------
+# 4. CAD & BIM tools: audit_dxf and audit_ifc
+# ---------------------------------------------------------------------------
+
+
+def _make_synthetic_dxf(dest: Path) -> None:
+    doc = ezdxf.new("R2018")
+    doc.header["$INSUNITS"] = 1  # Inches
+    doc.layers.add("E-FIRE-ALARM", color=1)
+    doc.layers.add("E-COMM-WAP", color=3)
+
+    blk_sd = doc.blocks.new(name="SMOKE_DET")
+    blk_sd.add_circle((0, 0), radius=6.0)
+    blk_wap = doc.blocks.new(name="WAP_CEIL")
+    blk_wap.add_lwpolyline([(-4, -4), (4, -4), (4, 4), (-4, 4)], close=True)
+
+    msp = doc.modelspace()
+    # 4 smoke detectors (including 2 coincident duplicates at (100, 100))
+    for pt in [(100, 100), (100, 100), (200, 100), (300, 100)]:
+        msp.add_blockref("SMOKE_DET", pt, dxfattribs={"layer": "E-FIRE-ALARM"})
+    # 2 WAPs
+    for pt in [(150, 200), (250, 200)]:
+        msp.add_blockref("WAP_CEIL", pt, dxfattribs={"layer": "E-COMM-WAP"})
+    # Annotations
+    msp.add_text("DATA HALL ZONE 1", dxfattribs={"layer": "E-FIRE-ALARM", "insert": (50, 50)})
+    msp.add_mtext("NOTE: VERIFY CEILING HEIGHT", dxfattribs={"layer": "E-COMM-WAP", "insert": (50, 250)})
+    # Intentional zero-length degenerate LINE
+    msp.add_line((10, 10), (10, 10), dxfattribs={"layer": "E-FIRE-ALARM"})
+    doc.saveas(str(dest))
+
+
+def _add_box_product(
+    model: Any,
+    *,
+    ifc_class: str,
+    name: str,
+    origin: tuple[float, float, float],
+    size: tuple[float, float, float],
+    storey: Any | None,
+    body_ctx: Any,
+    pset_name: str | None = None,
+    pset_props: dict[str, Any] | None = None,
+) -> Any:
+    el = ifcopenshell.api.run("root.create_entity", model, ifc_class=ifc_class, name=name)
+    if storey is not None:
+        ifcopenshell.api.run("spatial.assign_container", model, relating_structure=storey, products=[el])
+
+    # Place element at origin using a 4x4 matrix
+    import numpy as np
+
+    mat = np.eye(4, dtype=float)
+    mat[0, 3], mat[1, 3], mat[2, 3] = origin
+    ifcopenshell.api.run("geometry.edit_object_placement", model, product=el, matrix=mat)
+
+    dx, dy, dz = size
+    profile = model.create_entity(
+        "IfcRectangleProfileDef",
+        ProfileType="AREA",
+        XDim=dx,
+        YDim=dy,
+        Position=model.create_entity(
+            "IfcAxis2Placement2D",
+            Location=model.create_entity("IfcCartesianPoint", Coordinates=(dx / 2.0, dy / 2.0)),
+        ),
+    )
+    solid = model.create_entity(
+        "IfcExtrudedAreaSolid",
+        SweptArea=profile,
+        Position=model.create_entity(
+            "IfcAxis2Placement3D",
+            Location=model.create_entity("IfcCartesianPoint", Coordinates=(0.0, 0.0, 0.0)),
+        ),
+        ExtrudedDirection=model.create_entity("IfcDirection", DirectionRatios=(0.0, 0.0, 1.0)),
+        Depth=dz,
+    )
+    shape_rep = model.create_entity(
+        "IfcShapeRepresentation",
+        ContextOfItems=body_ctx,
+        RepresentationIdentifier="Body",
+        RepresentationType="SweptSolid",
+        Items=[solid],
+    )
+    el.Representation = model.create_entity("IfcProductDefinitionShape", Representations=[shape_rep])
+
+    if pset_name and pset_props:
+        pset = ifcopenshell.api.run("pset.add_pset", model, product=el, name=pset_name)
+        ifcopenshell.api.run("pset.edit_pset", model, pset=pset, properties=pset_props)
+    return el
+
+
+def _make_synthetic_ifc4(dest: Path) -> None:
+    model = ifcopenshell.api.run("project.create_file", version="IFC4")
+    proj = ifcopenshell.api.run("root.create_entity", model, ifc_class="IfcProject", name="DataHall")
+    ifcopenshell.api.run("unit.assign_unit", model, length={"is_metric": True, "raw": "METERS"})
+    model_ctx = ifcopenshell.api.run("context.add_context", model, context_type="Model")
+    body_ctx = ifcopenshell.api.run(
+        "context.add_context",
+        model,
+        context_type="Model",
+        context_identifier="Body",
+        target_view="MODEL_VIEW",
+        parent=model_ctx,
+    )
+    site = ifcopenshell.api.run("root.create_entity", model, ifc_class="IfcSite", name="Site1")
+    bldg = ifcopenshell.api.run("root.create_entity", model, ifc_class="IfcBuilding", name="HallA")
+    storey = ifcopenshell.api.run(
+        "root.create_entity", model, ifc_class="IfcBuildingStorey", name="Level1"
+    )
+    ifcopenshell.api.run("aggregate.assign_object", model, relating_object=proj, products=[site])
+    ifcopenshell.api.run("aggregate.assign_object", model, relating_object=site, products=[bldg])
+    ifcopenshell.api.run("aggregate.assign_object", model, relating_object=bldg, products=[storey])
+
+    # Pipe 1 (overhead, CHW, X in [0.0, 2.0], Y in [0.0, 0.2], Z in [3.0, 3.2])
+    _add_box_product(
+        model,
+        ifc_class="IfcPipeSegment",
+        name="CHW-SEG-1",
+        origin=(0.0, 0.0, 3.0),
+        size=(2.0, 0.2, 0.2),
+        storey=storey,
+        body_ctx=body_ctx,
+        pset_name="Pset_DCM_Routing",
+        pset_props={"Service": "CHW_SUPPLY", "Zone": "OVERHEAD"},
+    )
+    # Pipe 2 (same-service CHW joint overlap of 50 mm in X: [1.95, 4.0], Y [0.0, 0.2], Z [3.0, 3.2])
+    _add_box_product(
+        model,
+        ifc_class="IfcPipeSegment",
+        name="CHW-SEG-2",
+        origin=(1.95, 0.0, 3.0),
+        size=(2.05, 0.2, 0.2),
+        storey=storey,
+        body_ctx=body_ctx,
+        pset_name="Pset_DCM_Routing",
+        pset_props={"Service": "CHW_SUPPLY", "Zone": "OVERHEAD"},
+    )
+    # Busduct / Cable Carrier crossing Pipe 1 (cross-service clash at X [0.8, 1.1], Y [-0.5, 0.5], Z [3.05, 3.25])
+    _add_box_product(
+        model,
+        ifc_class="IfcCableCarrierSegment",
+        name="ELEC-TRAY-1",
+        origin=(0.8, -0.5, 3.05),
+        size=(0.3, 1.0, 0.2),
+        storey=storey,
+        body_ctx=body_ctx,
+        pset_name="Pset_DCM_Routing",
+        pset_props={"Service": "POWER_A", "Zone": "OVERHEAD"},
+    )
+    # Underfloor pipe (Z in [-0.6, -0.4], clear of all clashes)
+    _add_box_product(
+        model,
+        ifc_class="IfcPipeSegment",
+        name="COND-UF-1",
+        origin=(5.0, 5.0, -0.6),
+        size=(2.0, 0.15, 0.15),
+        storey=storey,
+        body_ctx=body_ctx,
+        pset_name="Pset_DCM_Routing",
+        pset_props={"Service": "CONDENSATE", "Zone": "UNDERFLOOR"},
+    )
+    # Orphan terminal (storey=None, no Pset_DCM_*)
+    _add_box_product(
+        model,
+        ifc_class="IfcFlowTerminal",
+        name="ORPHAN-TERM",
+        origin=(10.0, 10.0, 1.0),
+        size=(0.5, 0.5, 0.5),
+        storey=None,
+        body_ctx=body_ctx,
+    )
+    model.write(str(dest))
+
+
+def test_cad_and_bim_tools(env: Any) -> None:
+    _, ctx, workdir, scratch = env
+
+    # DXF audit
+    dxf_path = workdir / "plan.dxf"
+    _make_synthetic_dxf(dxf_path)
+    res_dxf = asyncio.run(execute_tool("audit_dxf", {"path": "plan.dxf"}, ctx))
+    assert not res_dxf.is_error
+    ddata = json.loads(res_dxf.text)
+    assert ddata["insunits"]["name"] == "Inches"
+    blocks_by_name = {b["name"]: b for b in ddata["blocks"]}
+    assert blocks_by_name["SMOKE_DET"]["insert_count"] == 4
+    assert blocks_by_name["WAP_CEIL"]["insert_count"] == 2
+    assert ddata["degenerate_entity_count"] == 1
+    assert len(ddata["duplicate_coincident_inserts"]) == 1
+    assert any("DATA HALL ZONE 1" in t["text"] for t in ddata["text_annotations"])
+
+    # IFC4 audit
+    ifc_path = workdir / "mep_model.ifc"
+    _make_synthetic_ifc4(ifc_path)
+    res_ifc = asyncio.run(
+        execute_tool(
+            "audit_ifc",
+            {
+                "path": "mep_model.ifc",
+                "clash_tolerance_mm": 2.0,
+                "pset_prefix": "Pset_DCM_",
+            },
+            ctx,
+        )
+    )
+    assert not res_ifc.is_error
+    idata = json.loads(res_ifc.text)
+    assert idata["schema"] == "IFC4"
+    assert idata["status"] == "fail"
+    assert "Pset_DCM_Routing" in idata["property_sets"]["dcm_psets"]
+    assert idata["property_sets"]["missing_prefix_count"] == 1
+    assert idata["spatial_containment"]["orphan_count"] == 1
+    # Verify BOTH same-service joint overlap (CHW-SEG-1 vs CHW-SEG-2: 50mm) AND cross-service clash!
+    assert idata["clashes"]["same_service_joint_overlap_count"] == 1
+    assert idata["clashes"]["cross_service_clash_count"] == 1
+    same_overlap = idata["clashes"]["same_service_joint_overlaps"][0]
+    assert same_overlap["min_overlap_mm"] == pytest.approx(50.0, abs=1.0)
+    # Verify elevation zone breakdown: 3 overhead, 1 underfloor, 1 mid_zone
+    zones = idata["geometry"]["elevation_zones_all"]
+    assert zones["overhead"] == 3
+    assert zones["underfloor"] == 1
+    assert zones["mid_zone"] == 1
+
+    assert list(scratch.iterdir()) == []
+
+
+# ---------------------------------------------------------------------------
+# 5. Office, ZIP archive, and Pint/SymPy unit math tools
+# ---------------------------------------------------------------------------
+
+
+def _make_synthetic_xlsx(dest: Path) -> None:
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "LoadCalc"
+    ws.append(["Panel", "Load_kW", "PF", "Apparent_kVA"])
+    ws.append(["LP-1", 100, 0.85, "=B2/C2"])
+    ws.append(["LP-2", 50, 0.0, "#DIV/0!"])
+    ws.append(["TOTAL", "=SUM(B2:B3)", "", "=SUM(#REF!)"])
+    wb.save(str(dest))
+
+
+def _make_synthetic_docx(dest: Path) -> None:
+    d = docx.Document()
+    d.add_heading("1. Executive Summary", level=1)
+    d.add_paragraph("This engineering basis of design verifies feeder sizing per NEC 2023.")
+    d.add_heading("2. Load Schedule", level=1)
+    d.add_paragraph("Pending utility transformer impedance: TBD.")
+    tbl = d.add_table(rows=2, cols=2)
+    tbl.cell(0, 0).text = "Feeder"
+    tbl.cell(0, 1).text = "Ampacity"
+    tbl.cell(1, 0).text = "F-1"
+    tbl.cell(1, 1).text = "400A"
+    d.add_heading("3. Appendix", level=1)  # Intentionally empty leaf section
+    d.save(str(dest))
+
+
+def test_office_zip_and_math_tools(env: Any) -> None:
+    _, ctx, workdir, scratch = env
+
+    # XLSX audit
+    xlsx_path = workdir / "calc.xlsx"
+    _make_synthetic_xlsx(xlsx_path)
+    res_xl = asyncio.run(execute_tool("audit_xlsx", {"path": "calc.xlsx"}, ctx))
+    assert not res_xl.is_error
+    xdata = json.loads(res_xl.text)
+    assert xdata["status"] == "fail"
+    assert xdata["total_formula_cells"] == 3
+    assert xdata["total_uncached_formulas"] == 3
+    assert xdata["total_excel_errors"] == 2
+    err_tokens = {e["error"] for e in xdata["sheets"][0]["excel_errors"]}
+    assert err_tokens == {"#DIV/0!", "#REF!"}
+
+    # DOCX audit
+    docx_path = workdir / "report.docx"
+    _make_synthetic_docx(docx_path)
+    res_doc = asyncio.run(execute_tool("audit_docx", {"path": "report.docx"}, ctx))
+    assert not res_doc.is_error
+    docdata = json.loads(res_doc.text)
+    assert docdata["heading_count"] == 3
+    assert docdata["empty_section_count"] == 1
+    assert docdata["empty_sections"][0]["heading"] == "3. Appendix"
+    assert docdata["placeholder_count"] == 1
+    assert docdata["table_count"] == 1
+
+    # ZIP audit (with healthy JSON/CSV/PDF + XLSX + zero-byte file + symlink + duplicate entry)
+    pdf_path = workdir / "calculations.pdf"
+    _make_synthetic_pdf(pdf_path)
+    zip_path = workdir / "submission.zip"
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("results/summary.json", json.dumps({"status": "ok", "score": 1.0}))
+        zf.writestr("results/loads.csv", "id,kw\nA,10\nB,20\n")
+        zf.write(pdf_path, arcname="results/calculations.pdf")
+        zf.write(xlsx_path, arcname="results/calc.xlsx")
+        zf.writestr("results/empty.md", "")
+        # Duplicate entry
+        zf.writestr("results/summary.json", json.dumps({"status": "dup"}))
+        # Forbidden Unix symlink entry
+        sym_info = zipfile.ZipInfo("results/bad_link")
+        sym_info.create_system = 3  # Unix
+        sym_info.external_attr = (stat.S_IFLNK | 0o777) << 16
+        zf.writestr(sym_info, "/etc/passwd")
+
+    res_zip = asyncio.run(
+        execute_tool(
+            "audit_zip",
+            {
+                "path": "submission.zip",
+                "required_paths": ["results/summary.json", "results/calculations.pdf", "results/missing.dxf"],
+                "deep_audit": True,
+            },
+            ctx,
+        )
+    )
+    assert not res_zip.is_error
+    zdata = json.loads(res_zip.text)
+    assert zdata["status"] == "fail"
+    assert "results/bad_link" in zdata["symlinks"]
+    assert "results/empty.md" in zdata["zero_byte_files"]
+    assert "results/summary.json" in zdata["duplicate_entries"]
+    assert "results/missing.dxf" in zdata["missing_required_paths"]
+    assert zdata["inner_audits"]["results/calc.xlsx"]["excel_errors"] == 2
+    assert zdata["inner_audits"]["results/loads.csv"]["row_count"] == 3
+    assert zdata["inner_audits"]["results/calculations.pdf"]["status"] == "pass"
+    assert zdata["inner_audits"]["results/calculations.pdf"]["page_count"] == 2
+
+    # verify_units_math: 3-phase current, dimensional mismatch, equivalence, SymPy solve
+    res_m1 = asyncio.run(
+        execute_tool(
+            "verify_units_math",
+            {
+                "expression": "P / (sqrt(3) * V * pf)",
+                "variables": {"P": "150 kW", "V": "480 V", "pf": "0.85"},
+                "target_unit": "A",
+            },
+            ctx,
+        )
+    )
+    assert not res_m1.is_error
+    m1 = json.loads(res_m1.text)
+    assert m1["status"] == "pass"
+    assert m1["evaluation"]["result"]["magnitude"] == pytest.approx(212.267, rel=1e-3)
+
+    # Dimensional mismatch caught deterministically
+    res_m2 = asyncio.run(
+        execute_tool(
+            "verify_units_math",
+            {
+                "expression": "L + P",
+                "variables": {"L": "10 ft", "P": "5 kW"},
+            },
+            ctx,
+        )
+    )
+    m2 = json.loads(res_m2.text)
+    assert m2["status"] == "fail"
+    assert m2["evaluation"]["dimensionally_consistent"] is False
+
+    # Engineering unit equivalence (tons of refrigeration vs BTU/hr, cfm, psf) & SymPy system
+    res_m3 = asyncio.run(
+        execute_tool(
+            "verify_units_math",
+            {
+                "check_equivalence": ["100 TR", "1200000 BTU/hour"],
+                "equations": ["x + y = 10", "2*x - y = 2"],
+            },
+            ctx,
+        )
+    )
+    m3 = json.loads(res_m3.text)
+    assert m3["status"] == "pass"
+    assert m3["equivalence"]["equivalent"] is True
+    assert m3["symbolic_solve"]["solutions"][0]["x"]["numeric"] == pytest.approx(4.0)
+    assert m3["symbolic_solve"]["solutions"][0]["y"]["numeric"] == pytest.approx(6.0)
+
+    # Verify cfm (NOT centifermi!) and structural psf/kip conversions
+    res_m4 = asyncio.run(
+        execute_tool(
+            "verify_units_math",
+            {
+                "expression": "q * w",
+                "variables": {"q": "50 psf", "w": "20 ft"},
+                "target_unit": "klf",
+            },
+            ctx,
+        )
+    )
+    m4 = json.loads(res_m4.text)
+    assert m4["status"] == "pass"
+    assert m4["evaluation"]["result"]["magnitude"] == pytest.approx(1.0, rel=1e-6)
+
+    res_m5 = asyncio.run(
+        execute_tool(
+            "verify_units_math",
+            {
+                "check_equivalence": ["60 cfm", "1 ft**3 / s"],
+            },
+            ctx,
+        )
+    )
+    m5 = json.loads(res_m5.text)
+    assert m5["status"] == "pass"
+    assert m5["equivalence"]["equivalent"] is True
+
+    assert list(scratch.iterdir()) == []
+
+
+def test_heavy_tools_do_not_block_event_loop(env: Any) -> None:
+    """Verify CPU-heavy tools run off the asyncio event loop via asyncio.to_thread."""
+    _, ctx, workdir, scratch = env
+    ifc_path = workdir / "mep_async.ifc"
+    _make_synthetic_ifc4(ifc_path)
+
+    async def _run() -> tuple[ToolResult, int]:
+        ticks = 0
+        done = asyncio.Event()
+
+        async def _heartbeat() -> None:
+            nonlocal ticks
+            while not done.is_set():
+                ticks += 1
+                await asyncio.sleep(0.001)
+
+        hb = asyncio.create_task(_heartbeat())
+        try:
+            res = await execute_tool("audit_ifc", {"path": "mep_async.ifc"}, ctx)
+        finally:
+            done.set()
+            await hb
+        return res, ticks
+
+    res, ticks = asyncio.run(_run())
+    assert not res.is_error
+    assert ticks >= 1
+    assert list(scratch.iterdir()) == []
+
+
+# ---------------------------------------------------------------------------
+# 6. Cross-provider review regression tests (#34)
+# ---------------------------------------------------------------------------
+
+
+def test_cross_provider_regressions(env: Any) -> None:
+    _, ctx, workdir, scratch = env
+
+    # 1a. SymPy AST safety + engineering symbols E, I, Fy (NOT e, sqrt(-1), F*y!)
+    res_beam = asyncio.run(
+        execute_tool(
+            "verify_units_math",
+            {
+                "equations": ["delta = P * L**3 / (3 * E * I)"],
+                "solve_for": ["I"],
+            },
+            ctx,
+        )
+    )
+    assert not res_beam.is_error
+    bdata = json.loads(res_beam.text)
+    assert bdata["status"] == "pass"
+    i_expr = bdata["symbolic_solve"]["solutions"][0]["I"]["exact"]
+    assert "E" in i_expr and "delta" in i_expr and "I" not in i_expr and "2.718" not in i_expr
+
+    res_fy = asyncio.run(
+        execute_tool(
+            "verify_units_math",
+            {"check_equivalence": ["Fy * Zx", "Zx * Fy"]},
+            ctx,
+        )
+    )
+    fy_data = json.loads(res_fy.text)
+    assert fy_data["status"] == "pass" and fy_data["equivalence"]["equivalent"] is True
+
+    # RCE attempt & huge exponent rejected cleanly
+    res_rce = asyncio.run(
+        execute_tool(
+            "verify_units_math",
+            {"equations": ["__import__('os').system('echo bad') = 0"]},
+            ctx,
+        )
+    )
+    assert res_rce.is_error
+
+    res_exp = asyncio.run(
+        execute_tool(
+            "verify_units_math",
+            {"expression": "2 ** 100000"},
+            ctx,
+        )
+    )
+    exp_data = json.loads(res_exp.text)
+    assert exp_data["status"] == "fail"
+
+    # 1b. ceil(20 ft / 16 in) == 15 (NOT 2!) and ceil(5 ft) raises DimensionalityError
+    res_ceil = asyncio.run(
+        execute_tool(
+            "verify_units_math",
+            {
+                "expression": "ceil(L / s)",
+                "variables": {"L": "20 ft", "s": "16 in"},
+            },
+            ctx,
+        )
+    )
+    cdata = json.loads(res_ceil.text)
+    assert cdata["status"] == "pass"
+    assert cdata["evaluation"]["result"]["magnitude"] == 15
+
+    res_ceil_dim = asyncio.run(
+        execute_tool(
+            "verify_units_math",
+            {"expression": "ceil(L)", "variables": {"L": "5 ft"}},
+            ctx,
+        )
+    )
+    assert json.loads(res_ceil_dim.text)["status"] == "fail"
+
+    # 2. Sparse 50,000-row XLSX completes fast without materializing empty cells
+    sparse_xlsx = workdir / "sparse.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws["A1"] = "Header"
+    ws["Z50000"] = 42.0
+    wb.save(str(sparse_xlsx))
+    res_sp = asyncio.run(execute_tool("audit_xlsx", {"path": "sparse.xlsx"}, ctx))
+    assert not res_sp.is_error
+    sp_data = json.loads(res_sp.text)
+    assert sp_data["sheets"][0]["non_empty_cells"] == 2
+    assert sp_data["sheets"][0]["max_row"] == 50000
+
+    # 3a. IFC host-filler exclusion (wall-door through opening must NOT be flagged as clash)
+    ifc_wall_door = workdir / "wall_door.ifc"
+    m = ifcopenshell.api.run("project.create_file", version="IFC4")
+    proj = ifcopenshell.api.run("root.create_entity", m, ifc_class="IfcProject", name="P")
+    ifcopenshell.api.run("unit.assign_unit", m, length={"is_metric": True, "raw": "METERS"})
+    mctx = ifcopenshell.api.run("context.add_context", m, context_type="Model")
+    bctx = ifcopenshell.api.run(
+        "context.add_context", m, context_type="Model", context_identifier="Body",
+        target_view="MODEL_VIEW", parent=mctx,
+    )
+    site = ifcopenshell.api.run("root.create_entity", m, ifc_class="IfcSite", name="S")
+    bldg = ifcopenshell.api.run("root.create_entity", m, ifc_class="IfcBuilding", name="B")
+    st = ifcopenshell.api.run("root.create_entity", m, ifc_class="IfcBuildingStorey", name="L1")
+    ifcopenshell.api.run("aggregate.assign_object", m, relating_object=proj, products=[site])
+    ifcopenshell.api.run("aggregate.assign_object", m, relating_object=site, products=[bldg])
+    ifcopenshell.api.run("aggregate.assign_object", m, relating_object=bldg, products=[st])
+    wall = _add_box_product(
+        m, ifc_class="IfcWall", name="W1", origin=(0.0, 0.0, 0.0), size=(4.0, 0.2, 3.0),
+        storey=st, body_ctx=bctx,
+    )
+    opening = _add_box_product(
+        m, ifc_class="IfcOpeningElement", name="O1", origin=(1.5, 0.0, 0.0), size=(1.0, 0.2, 2.1),
+        storey=None, body_ctx=bctx,
+    )
+    door = _add_box_product(
+        m, ifc_class="IfcDoor", name="D1", origin=(1.5, 0.0, 0.0), size=(1.0, 0.2, 2.1),
+        storey=st, body_ctx=bctx,
+    )
+    ifcopenshell.api.run("feature.add_feature", m, feature=opening, element=wall)
+    ifcopenshell.api.run("feature.add_filling", m, opening=opening, element=door)
+    m.write(str(ifc_wall_door))
+    res_wd = asyncio.run(execute_tool("audit_ifc", {"path": "wall_door.ifc"}, ctx))
+    assert not res_wd.is_error
+    wd_data = json.loads(res_wd.text)
+    assert wd_data["clashes"]["total_clashes"] == 0
+
+    # 3b. DXF MINSERT grid counting (2 rows x 3 cols = 6 inserts)
+    minsert_dxf = workdir / "minsert.dxf"
+    ddoc = ezdxf.new("R2018")
+    blk = ddoc.blocks.new(name="RACK_42U")
+    blk.add_lwpolyline([(0, 0), (1, 0), (1, 1), (0, 1)], close=True)
+    ins = ddoc.modelspace().add_blockref("RACK_42U", (0, 0))
+    ins.dxf.row_count = 2
+    ins.dxf.column_count = 3
+    ins.dxf.row_spacing = 10.0
+    ins.dxf.column_spacing = 10.0
+    ddoc.saveas(str(minsert_dxf))
+    res_mi = asyncio.run(execute_tool("audit_dxf", {"path": "minsert.dxf"}, ctx))
+    assert not res_mi.is_error
+    mi_data = json.loads(res_mi.text)
+    assert mi_data["blocks"][0]["insert_count"] == 6
+
+    # 4a. Rotated (/Rotate 90) PDF coordinate transform + symbol_counts before text_spans
+    rot_pdf = workdir / "rotated.pdf"
+    pdoc = pymupdf.open()
+    rpg = pdoc.new_page(width=600, height=800)
+    rpg.insert_text((100, 100), "SD-99", fontsize=12)
+    rpg.set_rotation(90)
+    # Also add huge E-size 36x48" sheet on page 2 to verify DPI OOM cap
+    pdoc.new_page(width=36 * 72, height=48 * 72)
+    pdoc.save(str(rot_pdf))
+    pdoc.close()
+
+    res_rot = asyncio.run(
+        execute_tool(
+            "extract_drawing_text",
+            {"path": "rotated.pdf", "page": 1, "crop": [0.8, 0.1, 1.0, 0.35], "symbol_regex": r"SD-\d+"},
+            ctx,
+        )
+    )
+    assert not res_rot.is_error
+    rot_data = json.loads(res_rot.text)
+    assert rot_data["total_symbol_matches"] == 1
+    assert res_rot.text.index('"symbol_counts"') < res_rot.text.index('"text_spans"')
+
+    res_big_sheet = asyncio.run(
+        execute_tool("render_pdf_page", {"path": "rotated.pdf", "page": 2, "dpi": 300}, ctx)
+    )
+    assert not res_big_sheet.is_error
+    bs_data = json.loads(res_big_sheet.text)
+    assert bs_data["dpi_capped"] is True
+    assert max(bs_data["width"], bs_data["height"]) <= 2400
+
+    # 5a. audit_zip dotfile (.env) + wrong_location_paths
+    z_loc = workdir / "loc.zip"
+    with zipfile.ZipFile(z_loc, "w") as zf:
+        zf.writestr(".env", "MODE=prod\n")
+        zf.writestr("nested/report.json", '{"ok": true}')
+    res_zloc = asyncio.run(
+        execute_tool(
+            "audit_zip",
+            {"path": "loc.zip", "required_paths": [".env", "report.json"]},
+            ctx,
+        )
+    )
+    zl_data = json.loads(res_zloc.text)
+    assert ".env" in zl_data["matched_required_paths"]
+    assert "report.json" in zl_data["missing_required_paths"]
+    assert zl_data["wrong_location_paths"]["report.json"] == ["nested/report.json"]
+
+    # 5b. 1-bit CAD scan downscale & GIF -> PNG conversion in read_file
+    scan_1bit = Image.new("1", (2400, 1200), color=1)
+    scan_1bit.save(workdir / "scan.png", format="PNG")
+    res_1b = asyncio.run(execute_tool("read_file", {"path": "scan.png"}, ctx))
+    assert not res_1b.is_error and len(res_1b.images) == 1
+    assert res_1b.images[0].mime_type == "image/png"
+
+    gif_im = Image.new("P", (100, 100), color=1)
+    gif_im.save(workdir / "anim.gif", format="GIF")
+    res_gif = asyncio.run(execute_tool("read_file", {"path": "anim.gif"}, ctx))
+    assert not res_gif.is_error and len(res_gif.images) == 1
+    assert res_gif.images[0].mime_type == "image/png"
+
+    assert list(scratch.iterdir()) == []

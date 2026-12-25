@@ -12,10 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Entrypoint that serves `harness.solve` over the serve protocol on `$PORT`."""
+"""Entrypoint serving `aegis.orchestrator.solve` over PLE Protocol v1 on `$PORT`."""
 
-import harness
+from aegis.orchestrator import solve
 import taskbridge
 
 if __name__ == "__main__":
-  taskbridge.run(harness.solve)
+  taskbridge.run(solve)

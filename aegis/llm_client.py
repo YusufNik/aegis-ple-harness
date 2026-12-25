@@ -1,0 +1,1260 @@
+"""Streaming SSE LLM client via httpx with full Gemini & Claude quirk handling."""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import json
+import re
+from typing import Any, Awaitable, Callable
+
+import httpx
+
+from aegis.config import HarnessConfig, ModelSpec, TokenTelemetry
+import taskbridge
+
+RETRY_WAITS = (5, 15, 30, 60, 120)
+MIN_OUTPUT_TOKENS = 1024
+CONTEXT_MARGIN = 1024
+
+DELTA_STANDARD_FIELDS = frozenset(
+    {"role", "content", "tool_calls", "reasoning", "reasoning_content", "refusal"}
+)
+CALL_STANDARD_FIELDS = frozenset({"index", "id", "type", "function"})
+FUNCTION_STANDARD_FIELDS = frozenset({"name", "arguments"})
+
+# Forbidden top-level parameter names
+GEMINI_FORBIDDEN_PARAMS = frozenset({"thinkingBudget", "thinking_budget"})
+CLAUDE_FORBIDDEN_PARAMS = frozenset(
+    {"temperature", "top_p", "top_k", "budget_tokens"}
+)
+
+CONTEXT_FULL_RE = re.compile(
+    r"context.?(length|window|size|limit)|maximum context|too many tokens"
+    r"|prompt is too long|maximum prompt length"
+    r"|(input|prompt|request|messages?)\b[^.]{0,40}(too long|exceed)"
+    r"|exceed[^.]{0,40}(token|context)",
+    re.I,
+)
+WINDOW_RE = re.compile(
+    r"maximum context length (?:is |of )?(\d+)"
+    r"|context (?:window|length|size)(?: limit)?(?: is| of)? (\d+)"
+    r"|tokens? > (\d+) maximum|maximum number of tokens allowed \((\d+)\)"
+    r"|maximum prompt length is (\d+)",
+    re.I,
+)
+PROMPT_RE = re.compile(
+    r"(\d+) input tokens|(\d+) in the messages|prompt is too long: (\d+)"
+    r"|input token count \((\d+)\)|request contains (\d+) tokens",
+    re.I,
+)
+UNSUPPORTED_RE = re.compile(
+    r"unsupported|unknown|unrecognized|not (?:supported|allowed|permitted)"
+    r"|extra inputs are not permitted|unexpected keyword",
+    re.I,
+)
+BAD_REQUEST_TYPES = frozenset({
+    "invalid_request_error",
+    "context_length_exceeded",
+    "invalid_value",
+    "invalid_prompt",
+})
+
+
+class LLMError(RuntimeError):
+  """Base error for LLM client failures."""
+
+
+class HTTPStatusError(LLMError):
+  """HTTP error returned by the model endpoint."""
+
+  def __init__(self, status_code: int, message: str):
+    super().__init__(f"HTTP {status_code}: {message}")
+    self.status_code = status_code
+    self.body = message
+
+
+class OutOfTime(LLMError):
+  """Raised when retrying a failed call would exceed the session deadline."""
+
+
+class CutOff(asyncio.TimeoutError):
+  """Raised when a streamed reply hits the per-call deadline."""
+
+  def __init__(self, reply: Reply | None = None):
+    super().__init__()
+    self.reply = reply
+
+
+class StreamCut(LLMError):
+  """Raised when an SSE stream ends without a finish reason or drops mid-turn."""
+
+  def __init__(self, message: str, reply: Reply | None = None):
+    super().__init__(message)
+    self.reply = reply
+
+
+class StreamBadRequest(LLMError):
+  """Raised when an SSE stream reports a non-retryable 400-equivalent error."""
+
+
+def visible_text(text: str) -> str:
+  """Strips inline `<think>...</think>` blocks from assistant text."""
+  return re.sub(r"<think>.*?(</think>|$)", "", text or "", flags=re.S).strip()
+
+
+def merge_thinking_blocks(
+    blocks: list[dict[str, Any]], new: list[Any]
+) -> list[dict[str, Any]]:
+  """Accumulates streamed Claude `thinking_blocks` deltas.
+
+  Joins consecutive deltas into the current block until a `signature` closes it;
+  redacted blocks (containing `data`) arrive whole and stay separate.
+  """
+  out = [dict(b) for b in blocks]
+  for b in new:
+    if not isinstance(b, dict):
+      continue
+    last = out[-1] if out else None
+    if (
+        last is None
+        or last.get("signature")
+        or last.get("data")
+        or b.get("data")
+        or last.get("type") != b.get("type")
+    ):
+      out.append(dict(b))
+      continue
+    last["thinking"] = (last.get("thinking") or "") + (b.get("thinking") or "")
+    if b.get("signature"):
+      last["signature"] = b["signature"]
+  return out
+
+
+def merge_extra(old: Any, new: Any, key: str = "") -> Any:
+  """Recursively merges provider-specific extra fields from stream deltas."""
+  if key == "thinking_blocks" and isinstance(new, list):
+    return merge_thinking_blocks(old if isinstance(old, list) else [], new)
+  if isinstance(old, dict) and isinstance(new, dict):
+    merged_dict = dict(old)
+    for k, v in new.items():
+      if v is not None:
+        merged_dict[k] = merge_extra(merged_dict.get(k), v, k)
+    return merged_dict
+  if isinstance(old, list) and isinstance(new, list):
+    return old + new
+  return new
+
+
+def is_signed_thinking(block: Any) -> bool:
+  """Returns True if a Claude thinking block is signed or redacted."""
+  return isinstance(block, dict) and bool(
+      block.get("signature") or block.get("data")
+  )
+
+
+def drop_thinking(
+    message: dict[str, Any],
+    unless: Callable[[Any], bool] = lambda _block: False,
+) -> dict[str, Any]:
+  """Filters `thinking_blocks` in `message`, keeping blocks matching `unless`."""
+  if isinstance(message.get("thinking_blocks"), list):
+    kept = [b for b in message["thinking_blocks"] if unless(b)]
+    if kept:
+      message["thinking_blocks"] = kept
+    else:
+      message.pop("thinking_blocks", None)
+  fields = message.get("provider_specific_fields")
+  if isinstance(fields, dict) and isinstance(fields.get("thinking_blocks"), list):
+    kept = [b for b in fields["thinking_blocks"] if unless(b)]
+    new_fields = dict(fields)
+    if kept:
+      new_fields["thinking_blocks"] = kept
+    else:
+      new_fields.pop("thinking_blocks", None)
+    if new_fields:
+      message["provider_specific_fields"] = new_fields
+    else:
+      message.pop("provider_specific_fields", None)
+  return message
+
+
+def parse_tool_arguments(call: dict[str, Any]) -> dict[str, Any] | str:
+  """Parses a tool call's JSON arguments or returns an error string.
+
+  Rewrites `call["arguments"]` as canonical JSON (`"{}"` on error) so endpoints
+  do not reject history containing malformed JSON arguments.
+  """
+  def _reject_const(const: str) -> None:
+    raise ValueError(f"{const} is not valid JSON")
+
+  try:
+    args = json.loads(call.get("arguments") or "{}", parse_constant=_reject_const)
+    if not isinstance(args, dict):
+      raise ValueError("arguments must be a JSON object")
+    call["arguments"] = (
+        json.dumps(args, ensure_ascii=False)
+        .encode("utf-8", "replace")
+        .decode("utf-8")
+    )
+    return args
+  except ValueError as exc:
+    call["arguments"] = "{}"
+    return (
+        f"error: tool call arguments are not a valid JSON object ({exc}); "
+        "send the call again with valid JSON"
+    )
+
+
+class Reply:
+  """Accumulates streamed deltas from one model turn."""
+
+  def __init__(self) -> None:
+    self.text: str = ""
+    self.reasoning: str = ""
+    self.calls: dict[int, dict[str, Any]] = {}
+    self.extra: dict[str, Any] = {}
+    self.finish: str | None = None
+    self.input_tokens: int = 0
+    self.output_tokens: int = 0
+    self.cache_read_tokens: int = 0
+    self._by_id: dict[str, int] = {}
+    self._last_key: int | None = None
+
+  def add_delta(self, delta: dict[str, Any]) -> None:
+    """Ingests one OpenAI Chat Completions delta dict."""
+    content = delta.get("content")
+    if isinstance(content, str):
+      self.text += content
+    reasoning = delta.get("reasoning_content") or delta.get("reasoning")
+    if isinstance(reasoning, str):
+      self.reasoning += reasoning
+    extra = {
+        k: v
+        for k, v in delta.items()
+        if k not in DELTA_STANDARD_FIELDS and v is not None
+    }
+    if extra:
+      self.extra = merge_extra(self.extra, extra)
+    for part in delta.get("tool_calls") or ():
+      if isinstance(part, dict):
+        self.add_call_delta(part)
+
+  def add_call_delta(self, part: dict[str, Any]) -> None:
+    """Accumulates one streamed tool-call delta, preserving extra_content."""
+    call_id = part.get("id") or ""
+    fn = part.get("function") if isinstance(part.get("function"), dict) else {}
+    name = fn.get("name") or ""
+    idx = part.get("index")
+
+    if isinstance(idx, int):
+      if (
+          idx in self.calls
+          and call_id
+          and self.calls[idx]["id"]
+          and self.calls[idx]["id"] != call_id
+      ):
+        key = max(self.calls) + 1
+      else:
+        key = idx
+    elif call_id and call_id in self._by_id:
+      key = self._by_id[call_id]
+    elif (
+        call_id
+        or self._last_key is None
+        or (name and self._starts_new_call(self.calls[self._last_key], name))
+    ):
+      key = (max(self.calls) + 1) if self.calls else 0
+    else:
+      key = self._last_key
+
+    if key not in self.calls:
+      self.calls[key] = {
+          "id": "",
+          "name": "",
+          "arguments": "",
+          "extra": {},
+          "function_extra": {},
+      }
+    if call_id:
+      self._by_id[call_id] = key
+
+    call = self.calls[key]
+    call["id"] = call["id"] or call_id
+    call["name"] = call["name"] or name
+    call["arguments"] += fn.get("arguments") or ""
+    call_extra = {
+        k: v
+        for k, v in part.items()
+        if k not in CALL_STANDARD_FIELDS and v is not None
+    }
+    if call_extra:
+      call["extra"] = merge_extra(call["extra"], call_extra)
+    fn_extra = {
+        k: v
+        for k, v in fn.items()
+        if k not in FUNCTION_STANDARD_FIELDS and v is not None
+    }
+    if fn_extra:
+      call["function_extra"] = merge_extra(call["function_extra"], fn_extra)
+    self._last_key = key
+
+  @staticmethod
+  def _starts_new_call(call: dict[str, Any], name: str) -> bool:
+    if not call["name"]:
+      return False
+    if name != call["name"]:
+      return True
+    try:
+      return isinstance(json.loads(call["arguments"]), dict)
+    except ValueError:
+      return False
+
+  def update_usage(self, usage: dict[str, Any] | None) -> None:
+    """Extracts token counts from OpenAI or Anthropic usage dicts.
+
+    Native Anthropic `usage.input_tokens` excludes `cache_read_input_tokens`
+    and `cache_creation_input_tokens`; sums all three into total `input_tokens`
+    so `session.usage` and `TokenTelemetry` match OpenAI/PLE accounting.
+    """
+    if not isinstance(usage, dict):
+      return
+    if "prompt_tokens" in usage and usage.get("prompt_tokens") is not None:
+      inp = int(usage["prompt_tokens"])
+    elif "input_tokens" in usage and usage.get("input_tokens") is not None:
+      inp = (
+          int(usage["input_tokens"])
+          + int(usage.get("cache_read_input_tokens") or 0)
+          + int(usage.get("cache_creation_input_tokens") or 0)
+      )
+    else:
+      inp = None
+
+    out = usage.get("completion_tokens")
+    if out is None:
+      out = usage.get("output_tokens")
+
+    details = usage.get("prompt_tokens_details")
+    cached = None
+    if isinstance(details, dict):
+      cached = details.get("cached_tokens")
+    if cached is None:
+      cached = usage.get("cache_read_input_tokens")
+
+    if inp is not None:
+      self.input_tokens = max(self.input_tokens, inp)
+    if out is not None:
+      self.output_tokens = max(self.output_tokens, int(out))
+    if cached is not None:
+      self.cache_read_tokens = max(self.cache_read_tokens, int(cached))
+
+  def finalize_calls(self, turn_index: int) -> None:
+    """Assigns synthetic IDs to nameless-ID calls and strips chat tokens."""
+    for n, call in self.calls.items():
+      call["id"] = call["id"] or f"call_{n}_{turn_index}"
+      call["name"] = call["name"].split("<|")[0].strip()
+
+  def to_message(self) -> dict[str, Any]:
+    """Builds the assistant history message preserving Gemini & Claude fields."""
+    msg: dict[str, Any] = {
+        **copy.deepcopy(self.extra),
+        "role": "assistant",
+        "content": self.text or None,
+    }
+    if self.calls:
+      msg["tool_calls"] = [
+          {
+              **copy.deepcopy(c["extra"]),
+              "id": c["id"],
+              "type": "function",
+              "function": {
+                  **copy.deepcopy(c["function_extra"]),
+                  "name": c["name"],
+                  "arguments": c["arguments"],
+              },
+          }
+          for c in self.calls.values()
+      ]
+    if self.reasoning:
+      msg["reasoning_content"] = self.reasoning
+    return drop_thinking(msg, unless=is_signed_thinking)
+
+
+def _strip_internal_keys(message: dict[str, Any]) -> dict[str, Any]:
+  """Removes internal `_aegis_*` metadata keys before wire serialization."""
+  return {k: v for k, v in message.items() if not k.startswith("_aegis_")}
+
+
+def _apply_cache_marker_to_message(msg: dict[str, Any]) -> dict[str, Any]:
+  """Returns a deep copy of `msg` with ephemeral `cache_control`."""
+  out = copy.deepcopy(msg)
+  content = out.get("content")
+  if isinstance(content, str) and content:
+    out["content"] = [{
+        "type": "text",
+        "text": content,
+        "cache_control": {"type": "ephemeral"},
+    }]
+  elif isinstance(content, list) and content:
+    last = content[-1]
+    if isinstance(last, dict):
+      last["cache_control"] = {"type": "ephemeral"}
+    else:
+      out["cache_control"] = {"type": "ephemeral"}
+  else:
+    out["cache_control"] = {"type": "ephemeral"}
+  return out
+
+
+def mark_claude_cache_control(
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]] | None]:
+  """Applies up to 4 ephemeral `cache_control` breakpoints for Claude.
+
+  Breakpoints:
+    1. Last tool definition (if `tools` is non-empty)
+    2. System message (index 0)
+    3. Newest message (index `-1`)
+    4. Mid/anchor message (`len(messages) - 3` when `len(messages) >= 4`)
+
+  Never mutates caller inputs and never exceeds 4 total breakpoints.
+  """
+  out_msgs = [_strip_internal_keys(m) for m in messages]
+  out_tools = copy.deepcopy(tools) if tools else None
+  remaining = 4
+
+  if out_tools:
+    last_tool = out_tools[-1]
+    if isinstance(last_tool, dict):
+      last_tool["cache_control"] = {"type": "ephemeral"}
+      remaining -= 1
+
+  if not out_msgs:
+    return out_msgs, out_tools
+
+  marked_indices: list[int] = []
+  candidates = [0, len(out_msgs) - 1]
+  if len(out_msgs) >= 4:
+    candidates.append(len(out_msgs) - 3)
+
+  for idx in candidates:
+    if remaining <= 0:
+      break
+    if idx < 0 or idx >= len(out_msgs) or idx in marked_indices:
+      continue
+    marked_indices.append(idx)
+    out_msgs[idx] = _apply_cache_marker_to_message(out_msgs[idx])
+    remaining -= 1
+
+  return out_msgs, out_tools
+
+
+def sanitize_tool_choice(
+    tool_choice: Any, spec: ModelSpec, has_tools: bool
+) -> Any:
+  """Returns a safe `tool_choice` value respecting Vertex Claude restrictions."""
+  if not has_tools:
+    return None
+  if tool_choice is None:
+    return "auto"
+  if spec.forbid_vertex_claude_params:
+    if tool_choice in ("auto", "none"):
+      return tool_choice
+    return "auto"
+  return tool_choice
+
+
+def sanitize_tools(
+    tools: list[dict[str, Any]] | None, spec: ModelSpec
+) -> list[dict[str, Any]] | None:
+  """Cleans tool schemas for provider compatibility."""
+  if not tools:
+    return None
+  cleaned = copy.deepcopy(tools)
+  for t in cleaned:
+    fn = t.get("function") if isinstance(t, dict) else None
+    if isinstance(fn, dict):
+      if spec.forbid_vertex_claude_params:
+        fn.pop("strict", None)
+      params = fn.get("parameters")
+      if isinstance(params, dict):
+        params.pop("$schema", None)
+  return cleaned
+
+
+def _strip_nested_keys(obj: Any, forbidden: frozenset[str]) -> None:
+  """Recursively removes `forbidden` keys from nested dicts/lists in place."""
+  if isinstance(obj, dict):
+    for k in list(obj.keys()):
+      if k in forbidden:
+        obj.pop(k, None)
+      else:
+        _strip_nested_keys(obj[k], forbidden)
+  elif isinstance(obj, list):
+    for item in obj:
+      _strip_nested_keys(item, forbidden)
+
+
+def build_openai_payload(
+    *,
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]] | None,
+    spec: ModelSpec,
+    model_name: str,
+    max_output_tokens: int,
+    token_limit_param: str = "max_completion_tokens",
+    effort: str | None = None,
+    tool_choice: Any = "auto",
+    stream: bool = True,
+    extra_params: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+  """Builds an OpenAI-compatible `/chat/completions` JSON request payload."""
+  clean_tools = sanitize_tools(tools, spec)
+  if spec.uses_cache_control:
+    wire_messages, wire_tools = mark_claude_cache_control(messages, clean_tools)
+  else:
+    wire_messages = [_strip_internal_keys(m) for m in messages]
+    wire_tools = clean_tools
+
+  payload: dict[str, Any] = {
+      "model": model_name,
+      "messages": wire_messages,
+      token_limit_param: int(max_output_tokens),
+      "stream": bool(stream),
+  }
+  if stream:
+    payload["stream_options"] = {"include_usage": True}
+  if wire_tools:
+    payload["tools"] = wire_tools
+    tc = sanitize_tool_choice(tool_choice, spec, has_tools=True)
+    if tc is not None:
+      payload["tool_choice"] = tc
+
+  if effort and spec.effort_levels:
+    if effort in spec.effort_levels:
+      payload["reasoning_effort"] = effort
+    elif spec.default_effort:
+      payload["reasoning_effort"] = spec.default_effort
+
+  if extra_params:
+    for k, v in extra_params.items():
+      if k in GEMINI_FORBIDDEN_PARAMS and spec.forbid_thinking_budget:
+        continue
+      if k in CLAUDE_FORBIDDEN_PARAMS and spec.forbid_vertex_claude_params:
+        continue
+      if (
+          k == "thinking"
+          and spec.forbid_vertex_claude_params
+          and isinstance(v, dict)
+          and (v.get("type") == "disabled" or "budget_tokens" in v)
+      ):
+        continue
+      payload[k] = v
+
+  # Defensive final guard (including nested extra_body.google.thinking_config)
+  if spec.forbid_thinking_budget:
+    _strip_nested_keys(payload, GEMINI_FORBIDDEN_PARAMS)
+  if spec.forbid_vertex_claude_params:
+    for k in CLAUDE_FORBIDDEN_PARAMS:
+      payload.pop(k, None)
+
+  return payload
+
+
+def build_anthropic_payload(
+    *,
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]] | None,
+    spec: ModelSpec,
+    model_name: str,
+    max_output_tokens: int,
+    effort: str | None = None,
+    tool_choice: Any = "auto",
+    stream: bool = True,
+) -> dict[str, Any]:
+  """Builds a native Anthropic `/v1/messages` request payload."""
+  system_blocks: list[dict[str, Any]] = []
+  anth_messages: list[dict[str, Any]] = []
+
+  for m in messages:
+    role = m.get("role")
+    if role == "system":
+      txt = m.get("content") or ""
+      if isinstance(txt, str) and txt:
+        system_blocks.append({"type": "text", "text": txt})
+      continue
+
+    if role == "assistant":
+      blocks: list[dict[str, Any]] = []
+      for tb in m.get("thinking_blocks") or ():
+        if is_signed_thinking(tb):
+          blocks.append(copy.deepcopy(tb))
+      content = m.get("content")
+      if isinstance(content, str) and content:
+        blocks.append({"type": "text", "text": content})
+      for tc in m.get("tool_calls") or ():
+        fn = tc.get("function") or {}
+        raw_args = fn.get("arguments") or "{}"
+        try:
+          parsed = (
+              json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+          )
+          if not isinstance(parsed, dict):
+            parsed = {}
+        except ValueError:
+          parsed = {}
+        blocks.append({
+            "type": "tool_use",
+            "id": tc.get("id") or "call_0",
+            "name": fn.get("name") or "",
+            "input": parsed,
+        })
+      if blocks:
+        anth_messages.append({"role": "assistant", "content": blocks})
+      continue
+
+    if role == "tool":
+      tool_content: list[dict[str, Any]] | str
+      images = m.get("_aegis_images") or []
+      text = m.get("content") if isinstance(m.get("content"), str) else ""
+      if images:
+        tool_content = []
+        if text:
+          tool_content.append({"type": "text", "text": text})
+        for img in images:
+          if img.get("label"):
+            tool_content.append(
+                {"type": "text", "text": f"[Image: {img['label']}]"}
+            )
+          tool_content.append({
+              "type": "image",
+              "source": {
+                  "type": "base64",
+                  "media_type": img["mime_type"],
+                  "data": img["data_b64"],
+              },
+          })
+      else:
+        tool_content = text
+      block = {
+          "type": "tool_result",
+          "tool_use_id": m.get("tool_call_id") or "call_0",
+          "content": tool_content,
+      }
+      if (
+          anth_messages
+          and anth_messages[-1]["role"] == "user"
+          and isinstance(anth_messages[-1]["content"], list)
+      ):
+        anth_messages[-1]["content"].append(block)
+      else:
+        anth_messages.append({"role": "user", "content": [block]})
+      continue
+
+    # role == "user"
+    if m.get("_aegis_visual") and anth_messages:
+      continue
+    content = m.get("content")
+    if isinstance(content, str):
+      blocks = [{"type": "text", "text": content}]
+    elif isinstance(content, list):
+      blocks = []
+      for item in content:
+        if not isinstance(item, dict):
+          continue
+        if item.get("type") == "text":
+          blocks.append({"type": "text", "text": item.get("text", "")})
+        elif item.get("type") == "image_url":
+          url = (item.get("image_url") or {}).get("url") or ""
+          if url.startswith("data:") and ";base64," in url:
+            header, b64 = url.split(";base64,", 1)
+            mime = header[5:] or "image/png"
+            blocks.append({
+                "type": "image",
+                "source": {"type": "base64", "media_type": mime, "data": b64},
+            })
+    else:
+      blocks = [{"type": "text", "text": str(content or "")}]
+    if (
+        anth_messages
+        and anth_messages[-1]["role"] == "user"
+        and isinstance(anth_messages[-1]["content"], list)
+    ):
+      anth_messages[-1]["content"].extend(blocks)
+    else:
+      anth_messages.append({"role": "user", "content": blocks})
+
+  anth_tools: list[dict[str, Any]] = []
+  for t in tools or ():
+    fn = t.get("function") if isinstance(t, dict) else None
+    if not isinstance(fn, dict):
+      continue
+    schema = copy.deepcopy(
+        fn.get("parameters") or {"type": "object", "properties": {}}
+    )
+    schema.pop("$schema", None)
+    anth_tools.append({
+        "name": fn["name"],
+        "description": fn.get("description") or fn["name"],
+        "input_schema": schema,
+    })
+
+  remaining = 4
+  if anth_tools:
+    anth_tools[-1]["cache_control"] = {"type": "ephemeral"}
+    remaining -= 1
+  if system_blocks and remaining > 0:
+    system_blocks[-1]["cache_control"] = {"type": "ephemeral"}
+    remaining -= 1
+  if anth_messages and remaining > 0:
+    for idx in (len(anth_messages) - 1, len(anth_messages) - 3):
+      if remaining <= 0:
+        break
+      if idx < 0 or (idx == len(anth_messages) - 3 and len(anth_messages) < 4):
+        continue
+      blocks = anth_messages[idx]["content"]
+      if isinstance(blocks, list) and blocks and isinstance(blocks[-1], dict):
+        if "cache_control" not in blocks[-1]:
+          blocks[-1]["cache_control"] = {"type": "ephemeral"}
+          remaining -= 1
+
+  payload: dict[str, Any] = {
+      "model": model_name,
+      "max_tokens": int(max_output_tokens),
+      "messages": anth_messages,
+      "stream": bool(stream),
+  }
+  if system_blocks:
+    payload["system"] = system_blocks
+  if anth_tools:
+    payload["tools"] = anth_tools
+    tc = sanitize_tool_choice(tool_choice, spec, has_tools=True)
+    if tc == "none":
+      payload["tool_choice"] = {"type": "none"}
+    elif tc == "auto":
+      payload["tool_choice"] = {"type": "auto"}
+  if effort and spec.effort_levels and effort in spec.effort_levels:
+    payload["output_config"] = {"effort": effort}
+
+  return payload
+
+
+def append_tool_results(
+    messages: list[dict[str, Any]],
+    call_results: list[tuple[str, Any]],
+    *,
+    api_style: str = "openai",
+    time_footer: str = "",
+) -> None:
+  """Appends tool results while keeping valid multimodal message ordering."""
+  collected_images: list[dict[str, str]] = []
+
+  for idx, (call_id, res) in enumerate(call_results):
+    if isinstance(res, str):
+      text = res
+      images = []
+    else:
+      text = getattr(res, "text", str(res))
+      images = list(getattr(res, "images", None) or [])
+
+    if time_footer and idx == len(call_results) - 1:
+      text = f"{text}\n{time_footer}"
+
+    img_dicts = [
+        {
+            "data_b64": img.data_b64,
+            "mime_type": img.mime_type,
+            "label": getattr(img, "label", "") or "",
+        }
+        for img in images
+        if getattr(img, "data_b64", "")
+    ]
+
+    msg: dict[str, Any] = {
+        "role": "tool",
+        "tool_call_id": call_id,
+        "content": text,
+    }
+    if img_dicts:
+      if api_style == "anthropic":
+        msg["_aegis_images"] = img_dicts
+      else:
+        collected_images.extend(img_dicts)
+    messages.append(msg)
+
+  if collected_images and api_style != "anthropic":
+    parts: list[dict[str, Any]] = []
+    for img in collected_images:
+      label = img["label"] or "rendered visual"
+      parts.append({"type": "text", "text": f"[Visual inspection: {label}]"})
+      parts.append({
+          "type": "image_url",
+          "image_url": {
+              "url": f"data:{img['mime_type']};base64,{img['data_b64']}"
+          },
+      })
+    messages.append({
+        "role": "user",
+        "content": parts,
+        "_aegis_visual": True,
+    })
+
+
+def classify_stream_error(error: Any) -> LLMError:
+  """Classifies an in-stream error object as bad request or transient cut."""
+  if isinstance(error, dict):
+    msg = str(error.get("message") or error)
+    err_type = error.get("type")
+    err_code = error.get("code")
+  else:
+    msg = str(error)
+    err_type = None
+    err_code = None
+  if ({err_type, err_code} & BAD_REQUEST_TYPES) or CONTEXT_FULL_RE.search(msg):
+    return StreamBadRequest(msg)
+  return StreamCut(f"stream reported error: {msg}")
+
+
+class LLMClient:
+  """Async httpx streaming client supporting OpenAI-compat & Anthropic SSE."""
+
+  def __init__(
+      self,
+      cfg: HarnessConfig,
+      telemetry: TokenTelemetry | None = None,
+      transport: httpx.AsyncBaseTransport | None = None,
+      retry_waits: tuple[float, ...] = RETRY_WAITS,
+  ):
+    self.cfg = cfg
+    self.spec: ModelSpec = cfg.spec
+    self.model_name: str = cfg.model_name
+    self.api_style: str = cfg.api_style
+    self.telemetry = telemetry or TokenTelemetry(cfg.spec)
+    self._retry_waits = retry_waits
+
+    self.output_ceiling: int = cfg.max_output_tokens
+    self.max_output: int = cfg.max_output_tokens
+    self.context_window: int | None = cfg.spec.context_window
+    self.last_prompt_tokens: int = 0
+    self.token_limit_param: str = "max_completion_tokens"
+    self.effort_supported: bool = bool(cfg.spec.effort_levels)
+
+    timeout = httpx.Timeout(connect=30.0, read=1200.0, write=60.0, pool=30.0)
+    self._http = httpx.AsyncClient(timeout=timeout, transport=transport)
+
+  async def aclose(self) -> None:
+    await self._http.aclose()
+
+  def endpoint_url_and_headers(self) -> tuple[str, dict[str, str]]:
+    """Returns `(url, headers)` for the configured API style."""
+    if self.api_style == "anthropic":
+      base = (
+          self.cfg.anthropic_base_url or self.cfg.model_base_url
+      ).rstrip("/")
+      if base.endswith("/v1/messages"):
+        url = base
+      elif base.endswith("/v1"):
+        url = f"{base}/messages"
+      else:
+        url = f"{base}/v1/messages"
+      key = self.cfg.anthropic_api_key or self.cfg.model_api_key
+      headers = {
+          "Content-Type": "application/json",
+          "anthropic-version": "2023-06-01",
+      }
+      if key:
+        headers["x-api-key"] = key
+      return url, headers
+
+    base = self.cfg.model_base_url.rstrip("/")
+    if base.endswith("/chat/completions"):
+      url = base
+    else:
+      url = f"{base}/chat/completions"
+    headers = {"Content-Type": "application/json"}
+    if self.cfg.model_api_key:
+      headers["Authorization"] = f"Bearer {self.cfg.model_api_key}"
+    return url, headers
+
+  def room(self) -> int | None:
+    if not self.context_window or not self.last_prompt_tokens:
+      return None
+    return self.context_window - self.last_prompt_tokens - CONTEXT_MARGIN
+
+  def output_limit(self) -> int:
+    avail = self.room()
+    if avail is None:
+      return self.output_ceiling
+    return max(MIN_OUTPUT_TOKENS, min(self.output_ceiling, avail))
+
+  def learn_context(self, error: str) -> bool:
+    win = WINDOW_RE.search(error)
+    prompt = PROMPT_RE.search(error)
+    if win:
+      self.context_window = int(next(g for g in win.groups() if g))
+    if prompt:
+      self.last_prompt_tokens = int(next(g for g in prompt.groups() if g))
+    return bool(prompt and self.context_window)
+
+  def _use_max_tokens(self, error: str) -> bool:
+    if (
+        self.token_limit_param != "max_completion_tokens"
+        or "max_completion_tokens" not in error
+        or not UNSUPPORTED_RE.search(error)
+    ):
+      return False
+    self.token_limit_param = "max_tokens"
+    return True
+
+  def _drop_effort(self, error: str) -> bool:
+    if not self.effort_supported or not re.search(
+        r"reasoning[._]effort|output_config", error, re.I
+    ):
+      return False
+    self.effort_supported = False
+    return True
+
+  def _shrink_output(self, error: str) -> bool:
+    if UNSUPPORTED_RE.search(error):
+      return False
+    excl = re.search(r"(\d+)\s*\(exclusive\)", error)
+    stated = re.search(
+        r"at most (\d+)|(\d+), which is the maximum|maximum (?:allowed"
+        r" )?(?:number of )?(?:output|completion) tokens (?:is |of )?(\d+)",
+        error,
+        re.I,
+    )
+    if excl:
+      new_lim = int(excl.group(1)) - 1
+    elif stated:
+      new_lim = int(next(g for g in stated.groups() if g))
+    elif re.search(
+        r"max_?(completion_)?tokens|maxOutputTokens|output tokens", error, re.I
+    ):
+      new_lim = self.max_output // 2
+    else:
+      return False
+    if new_lim >= self.max_output or new_lim < MIN_OUTPUT_TOKENS:
+      return False
+    self.output_ceiling = new_lim
+    return True
+
+  async def _remedy(
+      self,
+      error: str,
+      on_context_full: Callable[[str], Awaitable[bool]] | None = None,
+  ) -> bool:
+    if CONTEXT_FULL_RE.search(error):
+      sent = self.max_output
+      measured = self.learn_context(error)
+      avail = self.room()
+      if (
+          measured
+          and avail is not None
+          and avail >= MIN_OUTPUT_TOKENS
+          and self.output_limit() < sent
+      ):
+        return True
+      if on_context_full is not None and await on_context_full(error):
+        return True
+      if not measured and self.output_limit() < sent:
+        return True
+      return False
+    return (
+        self._use_max_tokens(error)
+        or self._drop_effort(error)
+        or self._shrink_output(error)
+    )
+
+  async def _stream_once(
+      self,
+      *,
+      messages: list[dict[str, Any]],
+      tools: list[dict[str, Any]] | None,
+      effort: str | None,
+      tool_choice: Any,
+      session: Any,
+      reserve: float,
+      head: str | None,
+  ) -> Reply:
+    self.max_output = self.output_limit()
+    active_effort = effort if self.effort_supported else None
+    url, headers = self.endpoint_url_and_headers()
+
+    if self.api_style == "anthropic":
+      payload = build_anthropic_payload(
+          messages=messages,
+          tools=tools,
+          spec=self.spec,
+          model_name=self.model_name,
+          max_output_tokens=self.max_output,
+          effort=active_effort,
+          tool_choice=tool_choice,
+          stream=True,
+      )
+    else:
+      payload = build_openai_payload(
+          messages=messages,
+          tools=tools,
+          spec=self.spec,
+          model_name=self.model_name,
+          max_output_tokens=self.max_output,
+          token_limit_param=self.token_limit_param,
+          effort=active_effort,
+          tool_choice=tool_choice,
+          stream=True,
+      )
+
+    reply = Reply()
+    left = session.time_left() if session is not None else None
+    call_timeout = None if left is None else max(0.1, left - reserve)
+
+    async def _read_stream() -> None:
+      async with self._http.stream(
+          "POST", url, headers=headers, json=payload
+      ) as resp:
+        if resp.status_code >= 400:
+          body_bytes = await resp.aread()
+          body_text = body_bytes.decode("utf-8", "replace")[:2000]
+          raise HTTPStatusError(resp.status_code, body_text)
+        if self.api_style == "anthropic":
+          await self._parse_anthropic_sse(resp, reply)
+        else:
+          await self._parse_openai_sse(resp, reply)
+
+    try:
+      await asyncio.wait_for(_read_stream(), timeout=call_timeout)
+    except (
+        asyncio.TimeoutError,
+        asyncio.CancelledError,
+        taskbridge.Cancelled,
+    ) as exc:
+      if head is not None and session is not None:
+        partial = visible_text(head + reply.text)
+        if partial:
+          session.final_message = partial
+      if isinstance(exc, (asyncio.CancelledError, taskbridge.Cancelled)):
+        raise
+      raise CutOff(reply=reply) from None
+    except (httpx.HTTPError, httpx.StreamError) as exc:
+      raise StreamCut(
+          f"HTTP stream interrupted: {type(exc).__name__}: {exc}",
+          reply=reply,
+      ) from exc
+
+    reply.finalize_calls(len(messages))
+    return reply
+
+  async def _parse_openai_sse(
+      self, resp: httpx.Response, reply: Reply
+  ) -> None:
+    content_type = (resp.headers.get("content-type") or "").lower()
+    if "application/json" in content_type:
+      data = json.loads((await resp.aread()).decode("utf-8", "replace"))
+      if "error" in data and data["error"]:
+        raise classify_stream_error(data["error"])
+      reply.update_usage(data.get("usage"))
+      choices = data.get("choices") or []
+      if choices:
+        choice = choices[0]
+        reply.finish = choice.get("finish_reason") or "stop"
+        msg = choice.get("message") or {}
+        reply.add_delta(msg)
+      return
+
+    async for line in resp.aiter_lines():
+      if not line or line.startswith(":"):
+        continue
+      if not line.startswith("data:"):
+        continue
+      raw = line[5:].strip()
+      if not raw:
+        continue
+      if raw == "[DONE]":
+        break
+      try:
+        chunk = json.loads(raw)
+      except ValueError:
+        continue
+      if not isinstance(chunk, dict):
+        continue
+      if chunk.get("error"):
+        raise classify_stream_error(chunk["error"])
+      reply.update_usage(chunk.get("usage"))
+      choices = chunk.get("choices") or []
+      if not choices:
+        continue
+      choice = choices[0]
+      if choice.get("finish_reason"):
+        reply.finish = choice["finish_reason"]
+      delta = choice.get("delta")
+      if isinstance(delta, dict):
+        reply.add_delta(delta)
+
+  async def _parse_anthropic_sse(
+      self, resp: httpx.Response, reply: Reply
+  ) -> None:
+    blocks_by_idx: dict[int, dict[str, Any]] = {}
+    thinking_accum: list[dict[str, Any]] = []
+
+    async for line in resp.aiter_lines():
+      if not line or not line.startswith("data:"):
+        continue
+      raw = line[5:].strip()
+      if not raw:
+        continue
+      try:
+        event = json.loads(raw)
+      except ValueError:
+        continue
+      if not isinstance(event, dict):
+        continue
+      etype = event.get("type")
+      if etype == "error":
+        raise classify_stream_error(event.get("error") or event)
+      elif etype == "message_start":
+        msg = event.get("message") or {}
+        reply.update_usage(msg.get("usage"))
+      elif etype == "content_block_start":
+        idx = int(event.get("index", len(blocks_by_idx)))
+        cb = event.get("content_block") or {}
+        blocks_by_idx[idx] = dict(cb)
+        if cb.get("type") == "tool_use":
+          reply.add_call_delta({
+              "index": idx,
+              "id": cb.get("id") or "",
+              "function": {"name": cb.get("name") or "", "arguments": ""},
+          })
+        elif cb.get("type") in ("thinking", "redacted_thinking"):
+          thinking_accum = merge_thinking_blocks(thinking_accum, [cb])
+      elif etype == "content_block_delta":
+        idx = int(event.get("index", 0))
+        delta = event.get("delta") or {}
+        dtype = delta.get("type")
+        if dtype == "text_delta":
+          reply.text += delta.get("text") or ""
+        elif dtype == "input_json_delta":
+          reply.add_call_delta({
+              "index": idx,
+              "function": {"arguments": delta.get("partial_json") or ""},
+          })
+        elif dtype == "thinking_delta":
+          thinking_accum = merge_thinking_blocks(
+              thinking_accum,
+              [{"type": "thinking", "thinking": delta.get("thinking") or ""}],
+          )
+        elif dtype == "signature_delta":
+          thinking_accum = merge_thinking_blocks(
+              thinking_accum,
+              [{"type": "thinking", "signature": delta.get("signature") or ""}],
+          )
+      elif etype == "message_delta":
+        delta = event.get("delta") or {}
+        sr = delta.get("stop_reason")
+        if sr:
+          reply.finish = "length" if sr == "max_tokens" else sr
+        reply.update_usage(event.get("usage"))
+      elif etype == "message_stop":
+        break
+
+    if thinking_accum:
+      reply.extra["thinking_blocks"] = thinking_accum
+
+  async def _record_reply_usage(
+      self, reply: Reply | None, phase: str, session: Any
+  ) -> None:
+    if reply is None:
+      return
+    if not (
+        reply.input_tokens or reply.output_tokens or reply.cache_read_tokens
+    ):
+      return
+    if reply.input_tokens > 0:
+      self.last_prompt_tokens = reply.input_tokens
+    self.telemetry.record(
+        phase,
+        reply.input_tokens,
+        reply.output_tokens,
+        reply.cache_read_tokens,
+    )
+    if session is not None:
+      await session.usage(
+          self.model_name,
+          reply.input_tokens,
+          reply.output_tokens,
+          reply.cache_read_tokens,
+      )
+
+  async def complete(
+      self,
+      *,
+      messages: list[dict[str, Any]],
+      tools: list[dict[str, Any]] | None,
+      session: Any,
+      phase: str = "solve",
+      effort: str | None = None,
+      tool_choice: Any = "auto",
+      reserve: float = 180.0,
+      head: str | None = None,
+      on_context_full: Callable[[str], Awaitable[bool]] | None = None,
+  ) -> Reply:
+    """Streams one completion with retries, backoff, 400/413 recovery, and usage reporting."""
+    waits = iter(self._retry_waits)
+    while True:
+      try:
+        reply = await self._stream_once(
+            messages=messages,
+            tools=tools,
+            effort=effort,
+            tool_choice=tool_choice,
+            session=session,
+            reserve=reserve,
+            head=head,
+        )
+        if reply.finish is None:
+          await self._record_reply_usage(reply, phase, session)
+          raise StreamCut("stream ended before reporting a finish_reason")
+        await self._record_reply_usage(reply, phase, session)
+        return reply
+      except CutOff as exc:
+        await self._record_reply_usage(exc.reply, phase, session)
+        raise
+      except HTTPStatusError as exc:
+        if exc.status_code == 413 and await self._remedy(
+            f"request too large (HTTP 413): context length exceeded; {exc.body}",
+            on_context_full,
+        ):
+          continue
+        if exc.status_code == 400 and await self._remedy(
+            exc.body, on_context_full
+        ):
+          continue
+        if not (exc.status_code in (408, 409, 429) or exc.status_code >= 500):
+          raise
+        failure: Exception = exc
+      except StreamBadRequest as exc:
+        if await self._remedy(str(exc), on_context_full):
+          continue
+        raise
+      except StreamCut as exc:
+        await self._record_reply_usage(exc.reply, phase, session)
+        failure = exc
+
+      wait = next(waits, None)
+      if wait is None:
+        raise failure
+      left = session.time_left() if session is not None else None
+      if left is not None and left - wait < reserve:
+        if session is not None:
+          await session.log(
+              f"llm[{phase}]: failed ({str(failure)[:250]}); no time to wait"
+              f" {wait}s"
+          )
+        raise OutOfTime(str(failure)[:300]) from failure
+      if session is not None:
+        await session.log(
+            f"llm[{phase}]: transient error ({str(failure)[:250]}); retrying in"
+            f" {wait}s"
+        )
+      await asyncio.sleep(wait)

@@ -106,6 +106,7 @@ class Session:
     self._ids = itertools.count(1)
     self._waiting: dict[str, asyncio.Future[dict[str, Any]]] = {}
     self._lock = asyncio.Lock()
+    self._inflight = asyncio.Semaphore(8)
 
   def time_left(self) -> float | None:
     """Returns remaining seconds before the task deadline, or `None`."""
@@ -202,21 +203,24 @@ class Session:
         **{k: v for k, v in fields.items() if v is not None},
     }
     frame = _frame(message)  # a message over MAX_FRAME raises here
-    future = asyncio.get_running_loop().create_future()
-    self._waiting[rid] = future
-    try:
+    async with self._inflight:
+      if self.cancelled.is_set():
+        raise Cancelled()
+      future = asyncio.get_running_loop().create_future()
+      self._waiting[rid] = future
       try:
-        await self._send(frame)
-      except ConnectionClosed:
-        self.cancelled.set()
-        if future.done() and not future.cancelled():
-          # the reader may have failed it already: read its exception, or
-          # asyncio logs it as never retrieved
-          future.exception()
-        raise Cancelled() from None
-      return await future
-    finally:
-      self._waiting.pop(rid, None)
+        try:
+          await self._send(frame)
+        except ConnectionClosed:
+          self.cancelled.set()
+          if future.done() and not future.cancelled():
+            # the reader may have failed it already: read its exception, or
+            # asyncio logs it as never retrieved
+            future.exception()
+          raise Cancelled() from None
+        return await future
+      finally:
+        self._waiting.pop(rid, None)
 
   async def exec(self, command: str, timeout_sec: int = 120) -> dict[str, Any]:
     """Runs `bash -c command` inside the task container in `workdir`.
