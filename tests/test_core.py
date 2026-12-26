@@ -1730,6 +1730,9 @@ def test_v25_mcp_schema_echo_and_world_reconciliation_prompts() -> None:
 def test_openai_gpt5_specs_payload_and_xhigh_clamp_remedy() -> None:
   """Verifies OpenAI GPT-5.5 / 5.4 / 5.4-mini ModelSpec, payload hygiene & xhigh->high 400 fallback."""
   for mid, exp_efforts in (
+      ("openai/gpt-6.3-astra", ("low", "medium", "high", "xhigh")),
+      ("openai/gpt-6.2-sol", ("low", "medium", "high", "xhigh")),
+      ("openai/gpt-5.6-sol", ("low", "medium", "high", "xhigh")),
       ("openai/gpt-5.5", ("low", "medium", "high", "xhigh")),
       ("openai/gpt-5.4", ("low", "medium", "high", "xhigh")),
       ("openai/gpt-5.4-mini", ("low", "medium", "high")),
@@ -1740,6 +1743,13 @@ def test_openai_gpt5_specs_payload_and_xhigh_clamp_remedy() -> None:
     assert spec.effort_levels == exp_efforts
     assert spec.default_effort == "high"
     assert spec.input_price_per_m > 0 and spec.output_price_per_m > 0
+
+  spec63 = resolve_model_spec("openai/gpt-6.3-astra")
+  assert spec63.max_output_tokens == 65_536
+  assert spec63.default_compact_at == 200_000
+  assert spec63.input_price_per_m == 3.00
+  assert spec63.cached_input_price_per_m == 0.30
+  assert spec63.output_price_per_m == 15.00
 
   # Verify payload uses max_completion_tokens, omits temperature/top_p/top_k, no cache_control
   spec55 = resolve_model_spec("openai/gpt-5.5")

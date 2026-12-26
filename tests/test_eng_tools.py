@@ -1615,3 +1615,92 @@ def test_v25_bounded_file_cache_reuse_invalidation_and_lru(
     assert removed >= 1
     assert not cache_dir.exists()
     assert list(scratch.iterdir()) == []
+
+
+# ---------------------------------------------------------------------------
+# 11. AEGIS-PLE v2.7 regression tests (#207): IFC4 EXPRESS schema validation gate
+# ---------------------------------------------------------------------------
+
+
+def test_v27_ifc_express_schema_validation_gate(env: Any) -> None:
+    _, ctx, workdir, scratch = env
+
+    # Helper creating a minimal valid IFC4 model with 1 overhead pipe
+    def _build_base_model() -> tuple[Any, Any]:
+        m = ifcopenshell.api.run("project.create_file", version="IFC4")
+        proj = ifcopenshell.api.run("root.create_entity", m, ifc_class="IfcProject", name="Hall")
+        ifcopenshell.api.run("unit.assign_unit", m, length={"is_metric": True, "raw": "METERS"})
+        mctx = ifcopenshell.api.run("context.add_context", m, context_type="Model")
+        bctx = ifcopenshell.api.run(
+            "context.add_context",
+            m,
+            context_type="Model",
+            context_identifier="Body",
+            target_view="MODEL_VIEW",
+            parent=mctx,
+        )
+        site = ifcopenshell.api.run("root.create_entity", m, ifc_class="IfcSite", name="S")
+        bldg = ifcopenshell.api.run("root.create_entity", m, ifc_class="IfcBuilding", name="B")
+        st = ifcopenshell.api.run("root.create_entity", m, ifc_class="IfcBuildingStorey", name="L1")
+        st.Elevation = 0.0
+        ifcopenshell.api.run("aggregate.assign_object", m, relating_object=proj, products=[site])
+        ifcopenshell.api.run("aggregate.assign_object", m, relating_object=site, products=[bldg])
+        ifcopenshell.api.run("aggregate.assign_object", m, relating_object=bldg, products=[st])
+        pipe = _add_box_product(
+            m,
+            ifc_class="IfcPipeSegment",
+            name="CHW-MAIN-1",
+            origin=(0.0, 0.0, 3.0),
+            size=(2.0, 0.2, 0.2),
+            storey=st,
+            body_ctx=bctx,
+            pset_name="Pset_DCM_Routing",
+            pset_props={"Service": "CHW"},
+        )
+        return m, pipe
+
+    # 1. Clean IFC4 model passes EXPRESS schema validation with 0 errors
+    m_clean, _ = _build_base_model()
+    clean_path = workdir / "clean_express.ifc"
+    m_clean.write(str(clean_path))
+    res_clean = asyncio.run(execute_tool("audit_ifc", {"path": "clean_express.ifc"}, ctx))
+    assert not res_clean.is_error
+    cdata = json.loads(res_clean.text)
+    assert cdata["schema_validation_ran"] is True
+    assert cdata["schema_express_rules_ran"] is True
+    assert cdata["schema_error_count"] == 0
+    assert cdata["schema_errors"] == []
+    assert cdata["status"] == "pass"
+
+    # 2. Duplicate IfcRelDefinesByProperties referencing two IfcPropertySets with the SAME
+    #    Name on one element violates IFC4 IfcUniqueDefinitionNames -> status == "fail"!
+    m_dup, pipe_dup = _build_base_model()
+    extra_prop = m_dup.create_entity(
+        "IfcPropertySingleValue",
+        Name="Zone",
+        NominalValue=m_dup.create_entity("IfcLabel", "OVERHEAD"),
+    )
+    dup_pset = m_dup.create_entity(
+        "IfcPropertySet",
+        GlobalId=ifcopenshell.guid.new(),
+        Name="Pset_DCM_Routing",  # Duplicate pset name on same pipe!
+        HasProperties=[extra_prop],
+    )
+    m_dup.create_entity(
+        "IfcRelDefinesByProperties",
+        GlobalId=ifcopenshell.guid.new(),
+        RelatedObjects=[pipe_dup],
+        RelatingPropertyDefinition=dup_pset,
+    )
+    dup_path = workdir / "dup_pset_express.ifc"
+    m_dup.write(str(dup_path))
+    res_dup = asyncio.run(execute_tool("audit_ifc", {"path": "dup_pset_express.ifc"}, ctx))
+    assert not res_dup.is_error
+    ddata = json.loads(res_dup.text)
+    assert ddata["schema_validation_ran"] is True
+    assert ddata["schema_express_rules_ran"] is True
+    assert ddata["schema_error_count"] >= 1
+    assert any("IfcUniqueDefinitionNames" in err for err in ddata["schema_errors"])
+    assert ddata["status"] == "fail"
+    assert any("gate_0" in issue for issue in ddata["issues"])
+    assert list(scratch.iterdir()) == []

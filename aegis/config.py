@@ -160,6 +160,18 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         cached_input_price_per_m=0.20,
         output_price_per_m=20.00,
     ),
+    "gpt-6.3-astra": ModelSpec(
+        canonical_id="gpt-6.3-astra",
+        family="openai",
+        context_window=400_000,
+        max_output_tokens=65_536,
+        default_compact_at=200_000,
+        effort_levels=("low", "medium", "high", "xhigh"),
+        default_effort="high",
+        input_price_per_m=3.00,
+        cached_input_price_per_m=0.30,
+        output_price_per_m=15.00,
+    ),
     "gpt-5.5": ModelSpec(
         canonical_id="gpt-5.5",
         family="openai",
@@ -293,6 +305,19 @@ def resolve_model_spec(model_name: str) -> ModelSpec:
         effort_levels=("low", "medium", "high"),
         default_effort="high",
         preserve_thought_signature=True,
+    )
+  if norm.startswith(("gpt-6", "gpt-5.6")):
+    return ModelSpec(
+        canonical_id=norm,
+        family="openai",
+        context_window=400_000,
+        max_output_tokens=65_536,
+        default_compact_at=200_000,
+        effort_levels=("low", "medium", "high", "xhigh"),
+        default_effort="high",
+        input_price_per_m=3.00,
+        cached_input_price_per_m=0.30,
+        output_price_per_m=15.00,
     )
   if norm.startswith("gpt-5"):
     return ModelSpec(

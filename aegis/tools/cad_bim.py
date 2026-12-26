@@ -14,6 +14,7 @@ Provides:
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
 import re
 import threading
@@ -311,6 +312,7 @@ def _audit_ifc_sync(
     min_clear_height_mm: float,
     clear_height_floor_band_mm: float,
     min_touch_clearance_mm: float,
+    validate_schema: bool,
     cancel_event: threading.Event,
 ) -> dict[str, Any]:
     clash_tol_m = clash_tol_mm / 1000.0
@@ -324,6 +326,51 @@ def _audit_ifc_sync(
         unit_scale = float(ifcopenshell.util.unit.calculate_unit_scale(model))
     except Exception:
         unit_scale = 1.0
+
+    # 0. Deterministic IFC EXPRESS schema validation (gate_0)
+    schema_validation_ran = False
+    schema_express_rules_ran = False
+    schema_error_count = 0
+    schema_errors: list[str] = []
+    if validate_schema and not cancel_event.is_set():
+        class _IfcErrorCollector(logging.Handler):
+            def __init__(self) -> None:
+                super().__init__(level=logging.ERROR)
+                self.count = 0
+                self.samples: list[str] = []
+
+            def emit(self, record: logging.LogRecord) -> None:
+                self.count += 1
+                if len(self.samples) < 25:
+                    msg = " ".join(self.format(record).split())
+                    self.samples.append(msg[:400])
+
+        val_logger = logging.getLogger(
+            f"aegis.ifc_validate.{id(model)}.{time.monotonic_ns()}"
+        )
+        val_logger.setLevel(logging.ERROR)
+        val_logger.propagate = False
+        collector = _IfcErrorCollector()
+        val_logger.addHandler(collector)
+        try:
+            import ifcopenshell.validate as _ifc_validate
+
+            try:
+                _ifc_validate.validate(model, val_logger, express_rules=True)
+                schema_validation_ran = True
+                schema_express_rules_ran = True
+            except (ImportError, ModuleNotFoundError):
+                collector.count = 0
+                collector.samples.clear()
+                _ifc_validate.validate(model, val_logger, express_rules=False)
+                schema_validation_ran = True
+                schema_express_rules_ran = False
+            schema_error_count = collector.count
+            schema_errors = collector.samples
+        except ImportError:
+            schema_validation_ran = False
+        finally:
+            val_logger.removeHandler(collector)
 
     # 1. Entity counts & spatial containment hierarchy
     all_products = list(model.by_type("IfcProduct"))
@@ -764,6 +811,12 @@ def _audit_ifc_sync(
     issues: list[str] = []
     if not projects:
         issues.append("Missing IfcProject root entity")
+    if schema_error_count > 0:
+        issues.append(
+            f"IFC EXPRESS schema validation failed ({schema_error_count} error(s), e.g. "
+            "IfcUniqueDefinitionNames duplicate property sets or invalid attributes) — "
+            "fix all schema errors before submission to pass gate_0!"
+        )
     _bvh_guidance = (
         "Triangle-mesh BVH clash checkers (bvh:0) flag BOTH >0 mm solid penetrations "
         "AND 0.000 mm exact coplanar touching faces as hard clashes! Leave a 2-5 mm "
@@ -821,7 +874,8 @@ def _audit_ifc_sync(
     status = (
         "fail"
         if (
-            total_hard_clashes > 0
+            schema_error_count > 0
+            or total_hard_clashes > 0
             or total_micro_overlaps > 0
             or total_mep_coplanar_touches > 0
             or not projects
@@ -833,6 +887,10 @@ def _audit_ifc_sync(
         "path": resolved,
         "bytes": size_bytes,
         "schema": schema,
+        "schema_validation_ran": schema_validation_ran,
+        "schema_express_rules_ran": schema_express_rules_ran,
+        "schema_error_count": schema_error_count,
+        "schema_errors": schema_errors,
         "unit_scale_to_m": unit_scale,
         "status": status,
         "issues": issues,
@@ -926,6 +984,7 @@ async def handle_audit_ifc(args: dict[str, Any], ctx: ToolContext) -> ToolResult
     min_clear_height_mm = max(0.0, float(args.get("min_clear_height_mm", 2600.0)))
     clear_height_floor_band_mm = max(0.0, float(args.get("clear_height_floor_band_mm", 500.0)))
     min_touch_clearance_mm = max(0.0, float(args.get("min_touch_clearance_mm", 1.0)))
+    validate_schema = bool(args.get("validate_schema", True))
 
     cancel_event = threading.Event()
     async with staged_task_file(ctx, path, suffix=".ifc") as (local_path, resolved, size_bytes):
@@ -946,6 +1005,7 @@ async def handle_audit_ifc(args: dict[str, Any], ctx: ToolContext) -> ToolResult
                 min_clear_height_mm=min_clear_height_mm,
                 clear_height_floor_band_mm=clear_height_floor_band_mm,
                 min_touch_clearance_mm=min_touch_clearance_mm,
+                validate_schema=validate_schema,
                 cancel_event=cancel_event,
             )
         except BaseException:
@@ -1219,7 +1279,9 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "audit_ifc",
             "description": (
-                "Deterministically audit an IFC BIM model (IFC4/IFC2X3): checks schema, entity "
+                "Deterministically audit an IFC BIM model (IFC4/IFC2X3): runs full EXPRESS "
+                "schema validation (ifcopenshell.validate express_rules=True, catching gate_0 "
+                "errors like IfcUniqueDefinitionNames duplicate property sets), checks entity "
                 "counts, Pset_* property sets (including Pset_DCM_*), spatial containment & "
                 "orphan elements, 3D bounding-box clash, micro-overlap (0.1..2.0 mm), and "
                 "coplanar face touch (<1.0 mm gap) detection — triangle-mesh BVH clash checkers "
@@ -1286,6 +1348,11 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                         "type": "number",
                         "description": "Overhead underside clear-height threshold (mm) above storey base (default 2600.0).",
                         "default": 2600.0,
+                    },
+                    "validate_schema": {
+                        "type": "boolean",
+                        "description": "Run ifcopenshell.validate(..., express_rules=True) EXPRESS schema validation (default true).",
+                        "default": True,
                     },
                 },
                 "required": ["path"],
