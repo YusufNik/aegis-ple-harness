@@ -859,6 +859,7 @@ class LLMClient:
     self.last_prompt_tokens: int = 0
     self.token_limit_param: str = "max_completion_tokens"
     self.effort_supported: bool = bool(cfg.spec.effort_levels)
+    self._effort_cap: str | None = None
 
     timeout = httpx.Timeout(connect=30.0, read=1200.0, write=60.0, pool=30.0)
     self._http = httpx.AsyncClient(timeout=timeout, transport=transport)
@@ -932,6 +933,16 @@ class LLMClient:
     self.token_limit_param = "max_tokens"
     return True
 
+  def _clamp_effort(self, error: str) -> bool:
+    if self._effort_cap == "high":
+      return False
+    if re.search(r"\bxhigh\b", error, re.I) and re.search(
+        r"reasoning[._]effort|invalid.?value|supported values", error, re.I
+    ):
+      self._effort_cap = "high"
+      return True
+    return False
+
   def _drop_effort(self, error: str) -> bool:
     if not self.effort_supported or not re.search(
         r"reasoning[._]effort|output_config", error, re.I
@@ -999,6 +1010,7 @@ class LLMClient:
       return False
     return (
         self._use_max_tokens(error)
+        or self._clamp_effort(error)
         or self._drop_effort(error)
         or self._shrink_output(error)
     )
@@ -1016,6 +1028,8 @@ class LLMClient:
   ) -> Reply:
     self.max_output = self.output_limit()
     active_effort = effort if self.effort_supported else None
+    if active_effort == "xhigh" and self._effort_cap == "high":
+      active_effort = "high"
     url, headers = self.endpoint_url_and_headers()
 
     if self.api_style == "anthropic":

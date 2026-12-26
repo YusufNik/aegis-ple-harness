@@ -55,6 +55,11 @@ _MEP_CLASSES = (
     "IfcCableFitting",
 )
 
+_MEP_ROUTING_CLASSES = (
+    "IfcFlowSegment",
+    "IfcFlowFitting",
+)
+
 _TRAY_CLASSES = (
     "IfcCableCarrierSegment",
     "IfcCableCarrierFitting",
@@ -305,12 +310,14 @@ def _audit_ifc_sync(
     min_tray_clearance_mm: float,
     min_clear_height_mm: float,
     clear_height_floor_band_mm: float,
+    min_touch_clearance_mm: float,
     cancel_event: threading.Event,
 ) -> dict[str, Any]:
     clash_tol_m = clash_tol_mm / 1000.0
     min_tray_clearance_m = max(0.0, min_tray_clearance_mm) / 1000.0
     min_clear_height_m = max(0.0, min_clear_height_mm) / 1000.0
     floor_band_m = max(0.0, clear_height_floor_band_mm) / 1000.0
+    min_touch_clearance_m = max(0.0, min_touch_clearance_mm) / 1000.0
     model = ifcopenshell.open(local_path)
     schema = str(model.schema)
     try:
@@ -431,6 +438,7 @@ def _audit_ifc_sync(
             "storey": storey_name,
             "storey_elev_m": storey_elev_m,
             "is_mep": any(el.is_a(cls) for cls in _MEP_CLASSES),
+            "is_mep_routing": any(el.is_a(cls) for cls in _MEP_ROUTING_CLASSES),
             "is_tray": any(el.is_a(cls) for cls in _TRAY_CLASSES),
             "is_pipe_or_duct": any(el.is_a(cls) for cls in _PIPE_DUCT_CLASSES),
         }
@@ -472,6 +480,7 @@ def _audit_ifc_sync(
                         "storey": meta["storey"],
                         "storey_elev_m": meta["storey_elev_m"],
                         "is_mep": meta["is_mep"],
+                        "is_mep_routing": meta["is_mep_routing"],
                         "is_tray": meta["is_tray"],
                         "is_pipe_or_duct": meta["is_pipe_or_duct"],
                         "bbox": box,  # (x0, y0, z0, x1, y1, z1) in meters
@@ -503,22 +512,25 @@ def _audit_ifc_sync(
             if item["is_mep"]:
                 mep_elev_zones[zone] += 1
 
-    # 4. Sweep-and-prune 3D clash, micro-overlap & vertical tray-stack clearance
+    # 4. Sweep-and-prune 3D clash, micro-overlap, coplanar touch & vertical tray-stack clearance
     excluded_pairs = _build_exclusion_pairs(model)
     sorted_boxes = sorted(aabbs, key=lambda item: item["bbox"][0])
     hard_clashes: list[dict[str, Any]] = []
     micro_overlaps: list[dict[str, Any]] = []
+    coplanar_touches: list[dict[str, Any]] = []
     same_service_clashes: list[dict[str, Any]] = []
     cross_service_clashes: list[dict[str, Any]] = []
     tray_clearance_violations: list[dict[str, Any]] = []
     total_hard_clashes = 0
     total_micro_overlaps = 0
+    total_coplanar_touches = 0
+    total_mep_coplanar_touches = 0
     total_same_service = 0
     total_cross_service = 0
     total_tray_clearance_violations = 0
     hard_clash_threshold_mm = 2.0
     mep_neighbor_count: Counter[int] = Counter()
-    prox_tol_m = 0.05
+    prox_tol_m = max(0.05, min_touch_clearance_m + 0.005)
 
     n_boxes = len(sorted_boxes)
     for i in range(n_boxes):
@@ -594,10 +606,54 @@ def _audit_ifc_sync(
                         )
 
             min_ov_m = min(ox, oy, oz)
-            if clash_tol_m > 0.0:
-                if min_ov_m < clash_tol_m - 1e-9:
-                    continue
-            elif min_ov_m <= 1e-9:
+            is_penetration = (
+                (min_ov_m >= clash_tol_m - 1e-9) if clash_tol_m > 0.0 else (min_ov_m > 1e-9)
+            )
+            if not is_penetration:
+                # Detect exact 0.000 mm coplanar touching faces or sub-clearance gaps
+                # (< min_touch_clearance_mm) strictly between routed MEP segments/fittings
+                # (IfcFlowSegment / IfcFlowFitting) overlapping > 1.0 mm on the other 2 axes.
+                # Restricting to routed MEP pairs avoids false positives from equipment/racks
+                # resting on floor slabs or hangers/supports touching pipes, while catching
+                # segment-to-segment bvh:0 coplanar triangle touches cleanly!
+                if (
+                    min_touch_clearance_m > 0.0
+                    and a["is_mep_routing"]
+                    and b["is_mep_routing"]
+                ):
+                    ov_min, ov_mid, ov_max = sorted((ox, oy, oz))
+                    if ov_mid > 0.001 and ov_max > 0.001 and ov_min > -min_touch_clearance_m + 1e-9:
+                        gap_mm = round(max(0.0, -ov_min) * 1000.0, 3)
+                        total_coplanar_touches += 1
+                        total_mep_coplanar_touches += 1
+                        if len(coplanar_touches) < max_clash_reports:
+                            coplanar_touches.append(
+                                {
+                                    "kind": (
+                                        "same_service_coplanar_touch"
+                                        if a["service"] == b["service"]
+                                        else "cross_service_coplanar_touch"
+                                    ),
+                                    "severity": "coplanar_touch",
+                                    "involves_mep": True,
+                                    "gap_mm": gap_mm,
+                                    "min_clearance_mm": round(min_touch_clearance_mm, 2),
+                                    "a": {
+                                        "id": a["id"],
+                                        "global_id": a["global_id"],
+                                        "class": a["class"],
+                                        "name": a["name"],
+                                        "service": a["service"],
+                                    },
+                                    "b": {
+                                        "id": b["id"],
+                                        "global_id": b["global_id"],
+                                        "class": b["class"],
+                                        "name": b["name"],
+                                        "service": b["service"],
+                                    },
+                                }
+                            )
                 continue
 
             xy_area = shapely_box(ax0, ay0, ax1, ay1).intersection(
@@ -708,6 +764,12 @@ def _audit_ifc_sync(
     issues: list[str] = []
     if not projects:
         issues.append("Missing IfcProject root entity")
+    _bvh_guidance = (
+        "Triangle-mesh BVH clash checkers (bvh:0) flag BOTH >0 mm solid penetrations "
+        "AND 0.000 mm exact coplanar touching faces as hard clashes! Leave a 2-5 mm "
+        "physical clearance gap between adjacent pipe/duct/tray segments (well within "
+        "connectivity tolerances) or connect via non-overlapping fittings."
+    )
     if total_hard_clashes > 0:
         issues.append(
             f"{total_hard_clashes} hard 3D solid clash(es) (> {hard_clash_threshold_mm:.1f} mm)"
@@ -715,10 +777,13 @@ def _audit_ifc_sync(
     if total_micro_overlaps > 0:
         issues.append(
             f"{total_micro_overlaps} micro-overlap solid penetration(s) "
-            f"({clash_tol_mm:g}..{hard_clash_threshold_mm:.1f} mm). "
-            "Triangle-mesh BVH clash checkers flag any >0 mm solid penetration; "
-            "NEVER use artificial joint-overlap 'engage' offsets — use exact 0.0 mm "
-            "flush butt joints or explicit IFC fittings."
+            f"({clash_tol_mm:g}..{hard_clash_threshold_mm:.1f} mm). {_bvh_guidance}"
+        )
+    if total_coplanar_touches > 0:
+        issues.append(
+            f"{total_coplanar_touches} coplanar/near-touching face pair(s) "
+            f"(gap < {min_touch_clearance_mm:g} mm, {total_mep_coplanar_touches} involving MEP). "
+            f"{_bvh_guidance}"
         )
     if total_same_service > 0:
         issues.append(
@@ -755,7 +820,12 @@ def _audit_ifc_sync(
 
     status = (
         "fail"
-        if (total_hard_clashes > 0 or total_micro_overlaps > 0 or not projects)
+        if (
+            total_hard_clashes > 0
+            or total_micro_overlaps > 0
+            or total_mep_coplanar_touches > 0
+            or not projects
+        )
         else ("warn" if issues else "pass")
     )
 
@@ -804,13 +874,17 @@ def _audit_ifc_sync(
         "clashes": {
             "tolerance_mm": clash_tol_mm,
             "hard_clash_threshold_mm": hard_clash_threshold_mm,
+            "min_touch_clearance_mm": min_touch_clearance_mm,
             "total_clashes": total_hard_clashes + total_micro_overlaps,
             "hard_clash_count": total_hard_clashes,
             "micro_overlap_count": total_micro_overlaps,
+            "coplanar_touch_count": total_coplanar_touches,
+            "mep_coplanar_touch_count": total_mep_coplanar_touches,
             "same_service_joint_overlap_count": total_same_service,
             "cross_service_clash_count": total_cross_service,
             "hard_clashes": hard_clashes,
             "micro_overlaps": micro_overlaps,
+            "coplanar_touches": coplanar_touches,
             "same_service_joint_overlaps": same_service_clashes,
             "cross_service_clashes": cross_service_clashes,
         },
@@ -851,6 +925,7 @@ async def handle_audit_ifc(args: dict[str, Any], ctx: ToolContext) -> ToolResult
     min_tray_clearance_mm = max(0.0, float(args.get("min_tray_clearance_mm", 300.0)))
     min_clear_height_mm = max(0.0, float(args.get("min_clear_height_mm", 2600.0)))
     clear_height_floor_band_mm = max(0.0, float(args.get("clear_height_floor_band_mm", 500.0)))
+    min_touch_clearance_mm = max(0.0, float(args.get("min_touch_clearance_mm", 1.0)))
 
     cancel_event = threading.Event()
     async with staged_task_file(ctx, path, suffix=".ifc") as (local_path, resolved, size_bytes):
@@ -870,6 +945,7 @@ async def handle_audit_ifc(args: dict[str, Any], ctx: ToolContext) -> ToolResult
                 min_tray_clearance_mm=min_tray_clearance_mm,
                 min_clear_height_mm=min_clear_height_mm,
                 clear_height_floor_band_mm=clear_height_floor_band_mm,
+                min_touch_clearance_mm=min_touch_clearance_mm,
                 cancel_event=cancel_event,
             )
         except BaseException:
@@ -1145,14 +1221,14 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "description": (
                 "Deterministically audit an IFC BIM model (IFC4/IFC2X3): checks schema, entity "
                 "counts, Pset_* property sets (including Pset_DCM_*), spatial containment & "
-                "orphan elements, 3D bounding-box clash & micro-overlap detection (default "
-                "0.1 mm tolerance, classifying hard_clashes >2.0 mm and micro_overlaps "
-                "0.1..2.0 mm — triangle-mesh BVH clash checkers flag any >0 mm solid "
-                "penetration, so NEVER use artificial joint-overlap 'engage' offsets; use "
-                "exact 0.0 mm flush butt joints or explicit IFC fittings), cable-tray vs "
-                "pipe/duct vertical stack clearance (default >=300 mm), low-underside "
-                "clear-height headroom diagnostics (default 500..2600 mm above storey base), "
-                "elevation zones, and MEP connectivity."
+                "orphan elements, 3D bounding-box clash, micro-overlap (0.1..2.0 mm), and "
+                "coplanar face touch (<1.0 mm gap) detection — triangle-mesh BVH clash checkers "
+                "(bvh:0) flag BOTH >0 mm solid penetrations AND 0.000 mm exact coplanar touching "
+                "faces as hard clashes! Leave a 2-5 mm physical clearance gap between adjacent "
+                "pipe/duct/tray segments (well within connectivity tolerances) or connect via "
+                "non-overlapping fittings — plus cable-tray vs pipe/duct vertical stack clearance "
+                "(default >=300 mm), low-underside clear-height headroom diagnostics "
+                "(default 500..2600 mm above storey base), elevation zones, and MEP connectivity."
             ),
             "parameters": {
                 "type": "object",
@@ -1166,6 +1242,16 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                             "0.1..2.0 mm as micro_overlap)."
                         ),
                         "default": 0.1,
+                    },
+                    "min_touch_clearance_mm": {
+                        "type": "number",
+                        "description": (
+                            "Minimum physical gap (in mm) required between adjacent routed MEP "
+                            "segments/fittings (IfcFlowSegment/IfcFlowFitting) overlapping >1 mm "
+                            "on the other 2 axes; gaps < this threshold (including 0.000 mm "
+                            "coplanar touching faces) are flagged as coplanar_touches (default 1.0)."
+                        ),
+                        "default": 1.0,
                     },
                     "overhead_threshold_m": {
                         "type": "number",

@@ -238,12 +238,12 @@ def test_model_quirk_table_and_effort_routing() -> None:
   assert cfg_opus.compact_at_tokens == 160_000
   assert cfg_opus.max_fix_rounds == 2
 
-  # v2.1 + v2.2 prompt protocol guards (traceability, exact demands vs capacity margin,
-  # 0.1 mm clash / 0.0 mm flush geometry, zero cosmetic-polish verifier rejections,
-  # and 4 atomic constraint-register rules)
+  # v2.1 + v2.2 + v2.6 prompt protocol guards (traceability, exact demands vs capacity margin,
+  # 0.1 mm clash / 2-5 mm clearance gap & zero 0.000 mm coplanar contact, zero cosmetic-polish
+  # verifier rejections, and 4 atomic constraint-register rules)
   assert "Document-to-Register" in INTAKE_SYSTEM_PROMPT
-  assert "0.0 mm" in WORKER_SYSTEM_PROMPT and "DCR <=" in WORKER_SYSTEM_PROMPT
-  assert "0.1 mm" in VERIFIER_SYSTEM_PROMPT
+  assert "2–5 mm" in WORKER_SYSTEM_PROMPT and "0.000 mm" in WORKER_SYSTEM_PROMPT and "DCR <=" in WORKER_SYSTEM_PROMPT
+  assert "0.1 mm" in VERIFIER_SYSTEM_PROMPT and "2–5 mm" in VERIFIER_SYSTEM_PROMPT and "0.000 mm" in VERIFIER_SYSTEM_PROMPT
   assert "NEVER reject or trigger a fix round solely for cosmetic" in VERIFIER_SYSTEM_PROMPT
   for prompt in (INTAKE_SYSTEM_PROMPT, WORKER_SYSTEM_PROMPT, VERIFIER_SYSTEM_PROMPT):
     p_low = prompt.lower()
@@ -1725,6 +1725,83 @@ def test_v25_mcp_schema_echo_and_world_reconciliation_prompts() -> None:
     assert "[Tool inputSchema for apps__mail_list_emails]:" in d_text
 
   asyncio.run(_run())
+
+
+def test_openai_gpt5_specs_payload_and_xhigh_clamp_remedy() -> None:
+  """Verifies OpenAI GPT-5.5 / 5.4 / 5.4-mini ModelSpec, payload hygiene & xhigh->high 400 fallback."""
+  for mid, exp_efforts in (
+      ("openai/gpt-5.5", ("low", "medium", "high", "xhigh")),
+      ("openai/gpt-5.4", ("low", "medium", "high", "xhigh")),
+      ("openai/gpt-5.4-mini", ("low", "medium", "high")),
+  ):
+    spec = resolve_model_spec(mid)
+    assert spec.family == "openai"
+    assert spec.context_window >= 400_000
+    assert spec.effort_levels == exp_efforts
+    assert spec.default_effort == "high"
+    assert spec.input_price_per_m > 0 and spec.output_price_per_m > 0
+
+  # Verify payload uses max_completion_tokens, omits temperature/top_p/top_k, no cache_control
+  spec55 = resolve_model_spec("openai/gpt-5.5")
+  payload = build_openai_payload(
+      messages=[
+          {"role": "system", "content": "You are an engineer."},
+          {"role": "user", "content": "Check load."},
+      ],
+      tools=_sample_tools(),
+      spec=spec55,
+      model_name="gpt-5.5",
+      max_output_tokens=32_768,
+      effort="high",
+  )
+  assert payload["max_completion_tokens"] == 32_768
+  assert "max_tokens" not in payload
+  assert payload["reasoning_effort"] == "high"
+  for omitted in ("temperature", "top_p", "top_k"):
+    assert omitted not in payload
+  assert _count_cache_controls(payload) == 0
+
+  # Verify HTTP 400 rejecting 'xhigh' steps down cleanly to 'high' (without disabling reasoning!)
+  async def _test_clamp() -> None:
+    seen: list[dict[str, Any]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+      body = json.loads(req.content.decode())
+      seen.append(body)
+      if body.get("reasoning_effort") == "xhigh":
+        return httpx.Response(
+            400,
+            text="Invalid value: 'xhigh'. Supported values are: 'low', 'medium', 'high'.",
+        )
+      sse = (
+          'data: {"choices":[{"delta":{"content":"gpt55-ok"},"finish_reason":"stop"}],'
+          '"usage":{"prompt_tokens":100,"completion_tokens":10}}\n\n'
+          "data: [DONE]\n\n"
+      )
+      return httpx.Response(
+          200, headers={"content-type": "text/event-stream"}, content=sse.encode()
+      )
+
+    cfg = HarnessConfig.from_env(
+        {"MODEL_NAME": "gpt-5.5", "MODEL_BASE_URL": "https://api.openai.com/v1"}
+    )
+    llm = LLMClient(cfg, transport=httpx.MockTransport(handler))
+    try:
+      rep = await llm.complete(
+          messages=[{"role": "user", "content": "verify"}],
+          tools=None,
+          session=FakeSession(),
+          effort="xhigh",
+      )
+    finally:
+      await llm.aclose()
+
+    assert rep.text == "gpt55-ok"
+    assert len(seen) == 2
+    assert seen[0]["reasoning_effort"] == "xhigh"
+    assert seen[1]["reasoning_effort"] == "high"
+
+  asyncio.run(_test_clamp())
 
 
 def test_cancel_emits_done_within_10s_and_inflight_semaphore() -> None:

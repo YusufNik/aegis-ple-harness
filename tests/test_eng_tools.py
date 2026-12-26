@@ -1245,7 +1245,7 @@ def test_v2_mep_clearance_and_compact_vlm_budget(env: Any) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 8. AEGIS-PLE v2.1 regression tests (#70): IFC 0.1 mm micro-overlap gate
+# 8. AEGIS-PLE v2.1 / v2.6 regression tests (#70, #186): micro-overlap & coplanar touch gate
 # ---------------------------------------------------------------------------
 
 
@@ -1297,7 +1297,7 @@ def test_v21_ifc_micro_overlap_gate(env: Any) -> None:
         pset_props={"Service": "CHW"},
     )
 
-    # Pair 2: Exact 0.0 mm flush butt joint ([0.0, 2.0] vs [2.0, 4.0]) -> MUST PASS!
+    # Pair 2: Exact 0.000 mm coplanar flush butt joint ([0.0, 2.0] vs [2.0, 4.0]) -> caught by v2.6!
     _add_box_product(
         m,
         ifc_class="IfcPipeSegment",
@@ -1320,23 +1320,136 @@ def test_v21_ifc_micro_overlap_gate(env: Any) -> None:
         pset_name="Pset_DCM_Routing",
         pset_props={"Service": "CHW"},
     )
+
+    # Pair 3: Clean 3.0 mm clearance gap ([0.0, 2.0] vs [2.003, 4.003]) -> MUST PASS!
+    _add_box_product(
+        m,
+        ifc_class="IfcPipeSegment",
+        name="CHW-CLEAR-1",
+        origin=(0.0, 4.0, 3.0),
+        size=(2.0, 0.2, 0.2),
+        storey=st,
+        body_ctx=bctx,
+        pset_name="Pset_DCM_Routing",
+        pset_props={"Service": "CHW"},
+    )
+    _add_box_product(
+        m,
+        ifc_class="IfcPipeSegment",
+        name="CHW-CLEAR-2",
+        origin=(2.003, 4.0, 3.0),
+        size=(2.0, 0.2, 0.2),
+        storey=st,
+        body_ctx=bctx,
+        pset_name="Pset_DCM_Routing",
+        pset_props={"Service": "CHW"},
+    )
     m.write(str(ifc_micro))
 
-    # Default audit_ifc (clash_tolerance_mm defaults to 0.1 mm) MUST catch the 1.0 mm overlap!
     res = asyncio.run(execute_tool("audit_ifc", {"path": "mep_micro_overlap.ifc"}, ctx))
     assert not res.is_error
     data = json.loads(res.text)
     assert data["status"] == "fail"
     clashes = data["clashes"]
     assert clashes["tolerance_mm"] == pytest.approx(0.1)
+    assert clashes["min_touch_clearance_mm"] == pytest.approx(1.0)
     assert clashes["hard_clash_count"] == 0
     assert clashes["micro_overlap_count"] == 1
-    assert clashes["total_clashes"] == 1
+    assert clashes["coplanar_touch_count"] == 1
+    assert clashes["mep_coplanar_touch_count"] == 1
     mo = clashes["micro_overlaps"][0]
     assert mo["severity"] == "micro_overlap"
     assert mo["min_overlap_mm"] == pytest.approx(1.0, abs=0.05)
     assert {mo["a"]["name"], mo["b"]["name"]} == {"CHW-ENGAGE-1", "CHW-ENGAGE-2"}
-    assert any("BVH" in issue and "0.0 mm" in issue for issue in data["issues"])
+    ct = clashes["coplanar_touches"][0]
+    assert ct["severity"] == "coplanar_touch"
+    assert ct["gap_mm"] == pytest.approx(0.0, abs=0.01)
+    assert {ct["a"]["name"], ct["b"]["name"]} == {"CHW-FLUSH-1", "CHW-FLUSH-2"}
+    assert any("bvh:0" in issue and "2-5 mm" in issue for issue in data["issues"])
+
+    # Standalone 0.000 mm coplanar flush pair -> status == "fail"
+    ifc_touch = workdir / "mep_coplanar_only.ifc"
+    m2 = ifcopenshell.api.run("project.create_file", version="IFC4")
+    p2 = ifcopenshell.api.run("root.create_entity", m2, ifc_class="IfcProject", name="Hall2")
+    ifcopenshell.api.run("unit.assign_unit", m2, length={"is_metric": True, "raw": "METERS"})
+    mc2 = ifcopenshell.api.run("context.add_context", m2, context_type="Model")
+    bc2 = ifcopenshell.api.run(
+        "context.add_context", m2, context_type="Model", context_identifier="Body",
+        target_view="MODEL_VIEW", parent=mc2,
+    )
+    s2 = ifcopenshell.api.run("root.create_entity", m2, ifc_class="IfcSite", name="S")
+    b2 = ifcopenshell.api.run("root.create_entity", m2, ifc_class="IfcBuilding", name="B")
+    st2 = ifcopenshell.api.run("root.create_entity", m2, ifc_class="IfcBuildingStorey", name="L1")
+    st2.Elevation = 0.0
+    ifcopenshell.api.run("aggregate.assign_object", m2, relating_object=p2, products=[s2])
+    ifcopenshell.api.run("aggregate.assign_object", m2, relating_object=s2, products=[b2])
+    ifcopenshell.api.run("aggregate.assign_object", m2, relating_object=b2, products=[st2])
+    _add_box_product(
+        m2, ifc_class="IfcPipeSegment", name="SPUR-1", origin=(0.0, 0.0, 3.0),
+        size=(2.0, 0.2, 0.2), storey=st2, body_ctx=bc2,
+        pset_name="Pset_DCM_Routing", pset_props={"Service": "CHW"},
+    )
+    _add_box_product(
+        m2, ifc_class="IfcPipeSegment", name="SPUR-2", origin=(2.0, 0.0, 3.0),
+        size=(2.0, 0.2, 0.2), storey=st2, body_ctx=bc2,
+        pset_name="Pset_DCM_Routing", pset_props={"Service": "CHW"},
+    )
+    m2.write(str(ifc_touch))
+    res_touch = asyncio.run(execute_tool("audit_ifc", {"path": "mep_coplanar_only.ifc"}, ctx))
+    tdata = json.loads(res_touch.text)
+    assert tdata["status"] == "fail"
+    assert tdata["clashes"]["hard_clash_count"] == 0
+    assert tdata["clashes"]["micro_overlap_count"] == 0
+    assert tdata["clashes"]["coplanar_touch_count"] == 1
+
+    # Standalone 3.0 mm clearance gap pair -> status == "pass" (0 clashes, 0 overlaps, 0 touches!)
+    ifc_clear = workdir / "mep_clean_3mm.ifc"
+    m3 = ifcopenshell.api.run("project.create_file", version="IFC4")
+    p3 = ifcopenshell.api.run("root.create_entity", m3, ifc_class="IfcProject", name="Hall3")
+    ifcopenshell.api.run("unit.assign_unit", m3, length={"is_metric": True, "raw": "METERS"})
+    mc3 = ifcopenshell.api.run("context.add_context", m3, context_type="Model")
+    bc3 = ifcopenshell.api.run(
+        "context.add_context", m3, context_type="Model", context_identifier="Body",
+        target_view="MODEL_VIEW", parent=mc3,
+    )
+    s3 = ifcopenshell.api.run("root.create_entity", m3, ifc_class="IfcSite", name="S")
+    b3 = ifcopenshell.api.run("root.create_entity", m3, ifc_class="IfcBuilding", name="B")
+    st3 = ifcopenshell.api.run("root.create_entity", m3, ifc_class="IfcBuildingStorey", name="L1")
+    st3.Elevation = 0.0
+    ifcopenshell.api.run("aggregate.assign_object", m3, relating_object=p3, products=[s3])
+    ifcopenshell.api.run("aggregate.assign_object", m3, relating_object=s3, products=[b3])
+    ifcopenshell.api.run("aggregate.assign_object", m3, relating_object=b3, products=[st3])
+    _add_box_product(
+        m3, ifc_class="IfcPipeSegment", name="OK-1", origin=(0.0, 0.0, 3.0),
+        size=(2.0, 0.2, 0.2), storey=st3, body_ctx=bc3,
+        pset_name="Pset_DCM_Routing", pset_props={"Service": "CHW"},
+    )
+    _add_box_product(
+        m3, ifc_class="IfcPipeSegment", name="OK-2", origin=(2.003, 0.0, 3.0),
+        size=(2.0, 0.2, 0.2), storey=st3, body_ctx=bc3,
+        pset_name="Pset_DCM_Routing", pset_props={"Service": "CHW"},
+    )
+    # Negative regression (#196): equipment resting flush (0.0 mm) on floor slab AND
+    # a hanger proxy touching an overhead pipe at 0.0 mm MUST NOT trigger coplanar_touches!
+    _add_box_product(
+        m3, ifc_class="IfcSlab", name="AccessFloor", origin=(0.0, 4.0, -0.2),
+        size=(4.0, 4.0, 0.2), storey=st3, body_ctx=bc3,
+    )
+    _add_box_product(
+        m3, ifc_class="IfcUnitaryEquipment", name="CRAH-01", origin=(1.0, 5.0, 0.0),
+        size=(1.2, 0.9, 2.2), storey=st3, body_ctx=bc3,
+    )
+    _add_box_product(
+        m3, ifc_class="IfcBuildingElementProxy", name="HANGER-01", origin=(0.5, 0.0, 3.2),
+        size=(0.1, 0.2, 0.5), storey=st3, body_ctx=bc3,
+    )
+    m3.write(str(ifc_clear))
+    res_clear = asyncio.run(execute_tool("audit_ifc", {"path": "mep_clean_3mm.ifc"}, ctx))
+    cldata = json.loads(res_clear.text)
+    assert cldata["status"] == "pass"
+    assert cldata["clashes"]["hard_clash_count"] == 0
+    assert cldata["clashes"]["micro_overlap_count"] == 0
+    assert cldata["clashes"]["coplanar_touch_count"] == 0
     assert list(scratch.iterdir()) == []
 
 
