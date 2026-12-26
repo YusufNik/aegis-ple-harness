@@ -1595,6 +1595,138 @@ def test_v24_pareto_watchdog_turn_caps_token_budget_checkpoints_and_reconciliati
   asyncio.run(_test_token_watchdog())
 
 
+def test_v25_mcp_schema_echo_and_world_reconciliation_prompts() -> None:
+  """Verifies v2.5 self-healing MCP inputSchema echo & World-MCP/reconciliation prompts."""
+  # 1. Prompt rules for Phase-1 live-app sweep & unrounded subtotals / confirmed-vs-ambiguous reconciliation
+  assert "live world-app sweep" in INTAKE_SYSTEM_PROMPT.lower()
+  assert "openproject" in INTAKE_SYSTEM_PROMPT.lower() and "nextcloud" in INTAKE_SYSTEM_PROMPT.lower()
+  for prompt in (WORKER_SYSTEM_PROMPT, VERIFIER_SYSTEM_PROMPT):
+    p_low = prompt.lower()
+    assert "unrounded subtotals" in p_low
+    assert "sensitivity flags" in p_low
+
+  # 2. Self-healing inputSchema echo on both `mcp_call` (catalog) & direct MCP validation/JSON-RPC errors
+  async def _run() -> None:
+    def make_handler(tool_count: int):
+      async def http_handler(url, method, headers, body, timeout_sec):
+        req = json.loads(body.decode())
+        m, rid = req["method"], req.get("id")
+        if m == "initialize":
+          return {
+              "status": 200,
+              "headers": {"Content-Type": "application/json"},
+              "body": json.dumps({
+                  "jsonrpc": "2.0",
+                  "id": rid,
+                  "result": {"protocolVersion": "2025-06-18", "capabilities": {}},
+              }).encode(),
+              "truncated": False,
+          }
+        if m == "notifications/initialized":
+          return {"status": 202, "headers": {}, "body": b"", "truncated": False}
+        if m == "tools/list":
+          tools = [
+              {
+                  "name": "mail_list_emails",
+                  "description": "List emails in mailbox",
+                  "inputSchema": {
+                      "$schema": "http://json-schema.org/draft-07/schema#",
+                      "type": "object",
+                      "properties": {
+                          "mailbox": {"type": "string", "enum": ["inbox", "sent"]},
+                          "limit": {"type": "integer"},
+                      },
+                      "required": ["mailbox"],
+                  },
+              },
+              {
+                  "name": "huge_schema_tool",
+                  "description": "Tool with very large schema",
+                  "inputSchema": {
+                      "type": "object",
+                      "properties": {f"field_{i}": {"type": "string", "description": "x" * 80} for i in range(40)},
+                  },
+              },
+          ] + [
+              {"name": f"extra_{i}", "description": "extra", "inputSchema": {"type": "object", "properties": {}}}
+              for i in range(max(0, tool_count - 2))
+          ]
+          return {
+              "status": 200,
+              "headers": {"Content-Type": "application/json"},
+              "body": json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"tools": tools}}).encode(),
+              "truncated": False,
+          }
+        if m == "tools/call":
+          tname = req["params"]["name"]
+          if tname == "mail_list_emails":
+            # Tool-level isError=True validation error (like FastMCP Unexpected keyword argument)
+            return {
+                "status": 200,
+                "headers": {"Content-Type": "application/json"},
+                "body": json.dumps({
+                    "jsonrpc": "2.0",
+                    "id": rid,
+                    "result": {
+                        "isError": True,
+                        "content": [{"type": "text", "text": "Validation error: Unexpected keyword argument 'folder'"}],
+                    },
+                }).encode(),
+                "truncated": False,
+            }
+          # JSON-RPC error object (-32602 Invalid params)
+          return {
+              "status": 200,
+              "headers": {"Content-Type": "application/json"},
+              "body": json.dumps({
+                  "jsonrpc": "2.0",
+                  "id": rid,
+                  "error": {"code": -32602, "message": "Invalid params"},
+              }).encode(),
+              "truncated": False,
+          }
+        raise AssertionError(f"unexpected {m}")
+      return http_handler
+
+    # Catalog mode (`mcp_call`)
+    sess_cat = FakeSession(mcp_servers=[{"name": "apps", "url": "http://127.0.0.1:8000/mcp/"}])
+    sess_cat.http_handler = make_handler(70)
+    mgr_cat = MCPManager(sess_cat, direct_max_tools=64, direct_max_bytes=25_000)
+    await mgr_cat.connect_all()
+    assert mgr_cat.mode == "catalog"
+    text, _imgs, is_err = await mgr_cat.execute_mcp_tool(
+        "mcp_call", {"name": "apps__mail_list_emails", "arguments": {"folder": "sent"}}
+    )
+    assert is_err is True
+    assert "Unexpected keyword argument" in text
+    assert "[Tool inputSchema for apps__mail_list_emails]:" in text
+    assert '"mailbox"' in text and '"$schema"' not in text
+
+    # Oversized schema truncated cleanly <= 2000 chars on JSON-RPC error
+    big_text, _imgs2, is_err2 = await mgr_cat.execute_mcp_tool(
+        "mcp_call", {"name": "apps__huge_schema_tool", "arguments": {"bad": 1}}
+    )
+    assert is_err2 is True
+    marker = "[Tool inputSchema for apps__huge_schema_tool]: "
+    assert marker in big_text
+    echoed_schema = big_text.split(marker, 1)[1]
+    assert len(echoed_schema) <= 2000 and echoed_schema.endswith("...")
+
+    # Direct mode also echoes schema on error
+    sess_dir = FakeSession(mcp_servers=[{"name": "apps", "url": "http://127.0.0.1:8000/mcp/"}])
+    sess_dir.http_handler = make_handler(2)
+    mgr_dir = MCPManager(sess_dir, direct_max_tools=64, direct_max_bytes=25_000)
+    await mgr_dir.connect_all()
+    assert mgr_dir.mode == "direct"
+    d_text, _imgs3, d_err = await mgr_dir.execute_mcp_tool(
+        "apps__mail_list_emails", {"folder": "sent"}
+    )
+    assert d_err is True
+    assert "[Tool inputSchema for apps__mail_list_emails]:" in d_text
+
+  asyncio.run(_run())
+
+
 def test_cancel_emits_done_within_10s_and_inflight_semaphore() -> None:
   """Verifies WebSocket `cancel` emits `done` promptly and Session caps 8 in-flight."""
 

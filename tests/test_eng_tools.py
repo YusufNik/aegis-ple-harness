@@ -62,6 +62,7 @@ class MockTaskSession:
         self._simulate_10mb_limit = simulate_10mb_limit
         self._exec_output_limit = exec_output_limit
         self.exec_calls: list[tuple[str, int]] = []
+        self.read_calls: list[str] = []
         self.write_calls: list[tuple[str, int, bool]] = []
 
     def time_left(self) -> float | None:
@@ -90,6 +91,7 @@ class MockTaskSession:
         }
 
     async def read_file(self, path: str) -> bytes:
+        self.read_calls.append(path)
         p = Path(path) if os.path.isabs(path) else Path(self.workdir) / path
         if not p.exists():
             raise FileNotFoundError(f"No such file: {path}")
@@ -1236,6 +1238,9 @@ def test_v2_mep_clearance_and_compact_vlm_budget(env: Any) -> None:
     assert res_crop.metadata["width"] == 2048
     assert res_crop.images[0].mime_type == "image/png"
 
+    # dense_sheet.png (>1.5 MiB) is expected in aegis_file_cache; zero leaked aegis_stage_* files!
+    assert [p for p in scratch.iterdir() if p.name != ws_mod.FILE_CACHE_DIRNAME] == []
+    ws_mod.clear_file_cache(ctx.scratch_dir)
     assert list(scratch.iterdir()) == []
 
 
@@ -1404,4 +1409,96 @@ def test_v22_atomic_register_row_hygiene(env: Any) -> None:
     assert zdata["inner_audits"]["compliance_matrix.csv"]["packed_multi_limit_row_count"] == 1
     assert any("Packed multi-limit register rows" in issue for issue in zdata["issues"])
 
+    assert list(scratch.iterdir()) == []
+
+
+# ---------------------------------------------------------------------------
+# 10. AEGIS-PLE v2.5 regression tests (#151): bounded serve-side file cache
+# ---------------------------------------------------------------------------
+
+
+def _make_large_pdf(dest: Path, *, payload_label: str = "REV-A") -> None:
+    """Build a valid multi-page PDF exceeding 1 MiB (by embedding a random image)."""
+    doc = pymupdf.open()
+    p1 = doc.new_page(width=612, height=792)
+    p1.insert_text((72, 72), f"ENGINEERING DRAWING {payload_label} - PAGE 1", fontsize=14)
+    # Embed a ~1.2 MiB uncompressed-noise PNG so total PDF size exceeds FILE_CACHE_MIN_BYTES (1 MiB)
+    noise_im = Image.frombytes("RGB", (700, 620), os.urandom(700 * 620 * 3))
+    buf = io.BytesIO()
+    noise_im.save(buf, format="PNG")
+    p1.insert_image(pymupdf.Rect(72, 120, 500, 500), stream=buf.getvalue())
+    p2 = doc.new_page(width=612, height=792)
+    p2.insert_text((72, 72), f"ENGINEERING DRAWING {payload_label} - PAGE 2", fontsize=14)
+    doc.save(str(dest))
+    doc.close()
+
+
+def test_v25_bounded_file_cache_reuse_invalidation_and_lru(
+    env: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session, ctx, workdir, scratch = env
+
+    large_pdf = workdir / "large_plan.pdf"
+    _make_large_pdf(large_pdf, payload_label="REV-A")
+    assert large_pdf.stat().st_size > ws_mod.FILE_CACHE_MIN_BYTES
+
+    # 1. Repeated inspect_pdf + render_pdf_page calls on >1 MiB PDF transfer ONLY ONCE!
+    session.read_calls.clear()
+    res1 = asyncio.run(execute_tool("inspect_pdf", {"path": "large_plan.pdf", "pages": [1]}, ctx))
+    assert not res1.is_error
+    assert "REV-A" in res1.text
+    assert len(session.read_calls) == 1
+
+    res2 = asyncio.run(execute_tool("render_pdf_page", {"path": "large_plan.pdf", "page": 1}, ctx))
+    assert not res2.is_error and len(res2.images) == 1
+    assert len(session.read_calls) == 1  # serve-side cache hit!
+
+    res3 = asyncio.run(execute_tool("render_pdf_page", {"path": "large_plan.pdf", "page": 2}, ctx))
+    assert not res3.is_error and len(res3.images) == 1
+    assert len(session.read_calls) == 1  # still cached!
+
+    # 2. Modifying the file invalidates cache cleanly via (mtime_ns, size_bytes)
+    _make_large_pdf(large_pdf, payload_label="REV-B-UPDATED")
+    st = large_pdf.stat()
+    os.utime(large_pdf, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
+    res4 = asyncio.run(execute_tool("inspect_pdf", {"path": "large_plan.pdf", "pages": [1]}, ctx))
+    assert not res4.is_error
+    assert "REV-B-UPDATED" in res4.text
+    assert len(session.read_calls) == 2  # invalidated and re-fetched once!
+
+    # 3. Simulated >10 MiB chunked transfer caches after 1st pull -> 0 chunked execs on 2nd call!
+    chunked_pdf = workdir / "huge_chunked.pdf"
+    _make_large_pdf(chunked_pdf, payload_label="HUGE-1")
+    session._simulate_10mb_limit = True
+    session.exec_calls.clear()
+    r_c1 = asyncio.run(execute_tool("render_pdf_page", {"path": "huge_chunked.pdf", "page": 1}, ctx))
+    assert not r_c1.is_error and len(r_c1.images) == 1
+    chunk_execs_first = sum(1 for cmd, _ in session.exec_calls if "b64encode" in cmd)
+    assert chunk_execs_first >= 16  # >1 MiB in 64 KiB chunks
+
+    session.exec_calls.clear()
+    r_c2 = asyncio.run(execute_tool("render_pdf_page", {"path": "huge_chunked.pdf", "page": 2}, ctx))
+    assert not r_c2.is_error and len(r_c2.images) == 1
+    chunk_execs_second = sum(1 for cmd, _ in session.exec_calls if "b64encode" in cmd)
+    assert chunk_execs_second == 0  # ZERO chunked reads on cache hit!
+    session._simulate_10mb_limit = False
+
+    # 4. Bounded LRU eviction under tight cap + clear_file_cache cleanup
+    ws_mod.clear_file_cache(ctx.scratch_dir)
+    monkeypatch.setattr(ws_mod, "FILE_CACHE_MAX_BYTES", 2 * 1024 * 1024)
+    pdf_a = workdir / "lru_a.pdf"
+    pdf_b = workdir / "lru_b.pdf"
+    _make_large_pdf(pdf_a, payload_label="LRU-A")
+    _make_large_pdf(pdf_b, payload_label="LRU-B")
+    asyncio.run(execute_tool("inspect_pdf", {"path": "lru_a.pdf", "pages": [1]}, ctx))
+    asyncio.run(execute_tool("inspect_pdf", {"path": "lru_b.pdf", "pages": [1]}, ctx))
+    cache_dir = scratch / ws_mod.FILE_CACHE_DIRNAME
+    cached_files = list(cache_dir.iterdir())
+    total_cached = sum(p.stat().st_size for p in cached_files)
+    assert total_cached <= 2 * 1024 * 1024
+    assert len(cached_files) == 1  # oldest entry evicted cleanly!
+
+    removed = ws_mod.clear_file_cache(ctx.scratch_dir)
+    assert removed >= 1
+    assert not cache_dir.exists()
     assert list(scratch.iterdir()) == []

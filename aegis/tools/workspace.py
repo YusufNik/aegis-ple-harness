@@ -14,12 +14,18 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import hashlib
 import io
 import json
 import os
 import posixpath
 import shlex
+import shutil
 import tempfile
+import threading
+import time
+from collections import OrderedDict
+from pathlib import Path
 from typing import Any, AsyncIterator
 
 from PIL import Image
@@ -33,6 +39,10 @@ MAX_WRITE_CHUNK_BYTES = 8 * 1024 * 1024
 _CHUNKED_READ_SIZE = 64 * 1024
 # Hard cap for serve-side staging of large task files (serve /tmp is 1 GiB)
 DEFAULT_MAX_FETCH_BYTES = 100 * 1024 * 1024
+# Bounded serve-side LRU file cache inside ctx.scratch_dir/aegis_file_cache
+FILE_CACHE_DIRNAME = "aegis_file_cache"
+FILE_CACHE_MIN_BYTES = 1 * 1024 * 1024  # cache files >= 1 MiB (validated via stat)
+FILE_CACHE_MAX_BYTES = 250 * 1024 * 1024  # <= 250 MiB total cache cap (1 GiB /tmp safe)
 # VLM image limits: compact full-sheet budget (1600px, <=900 KiB) prevents multi-MB
 # payloads from slowing LLM calls, while cropped zooms retain high-res 2048px PNG detail.
 MAX_VLM_IMAGE_BYTES = 900 * 1024
@@ -238,43 +248,281 @@ def encode_image_for_vlm(
     return block, info
 
 
-async def fetch_file_bytes(
+# ---------------------------------------------------------------------------
+# Bounded per-session LRU serve-side file cache (ctx.scratch_dir/aegis_file_cache)
+# ---------------------------------------------------------------------------
+
+_CACHE_LOCK = threading.Lock()
+# Maps norm_cache_dir -> OrderedDict[cache_key, dict(path, size, mtime_ns, session_id, resolved)]
+# where cache_key = (session_id, resolved_task_path)
+_FILE_CACHE_INDEX: dict[str, OrderedDict[tuple[int, str], dict[str, Any]]] = {}
+# Active local cache file paths currently yielded by staged_task_file (protected from eviction)
+_ACTIVE_CACHE_PATHS: dict[str, int] = {}
+
+
+def _cache_dir_for(scratch_dir: str) -> str:
+    return os.path.normpath(os.path.join(scratch_dir or "/tmp", FILE_CACHE_DIRNAME))
+
+
+def _cache_filename(session_id: int, resolved: str, mtime_ns: int, size_bytes: int, suffix: str) -> str:
+    digest = hashlib.sha256(
+        f"{session_id}:{resolved}:{mtime_ns}:{size_bytes}".encode("utf-8")
+    ).hexdigest()[:24]
+    clean_suf = suffix if (suffix and len(suffix) <= 12 and "/" not in suffix) else ".bin"
+    return f"cache_{digest}{clean_suf}"
+
+
+async def _stat_task_file(ctx: ToolContext, resolved: str) -> tuple[int, int] | None:
+    """Return ``(mtime_ns, size_bytes)`` for ``resolved`` inside task container, or ``None``."""
+    qpath = shlex.quote(resolved)
+    cmd = (
+        "python3 -c 'import os,sys; s=os.stat(sys.argv[1]); print(s.st_mtime_ns, s.st_size)' "
+        f"{qpath} 2>/dev/null || stat -c '%Y %s' {qpath}"
+    )
+    try:
+        res = await ctx.session.exec(cmd, timeout_sec=20)
+    except Exception:
+        return None
+    if res.get("exit_code", 1) != 0:
+        return None
+    lines = [ln.strip() for ln in str(res.get("output") or "").splitlines() if ln.strip()]
+    if not lines:
+        return None
+    parts = lines[-1].split()
+    if len(parts) < 2:
+        return None
+    try:
+        mtime_raw = int(parts[0])
+        size_bytes = int(parts[1])
+    except ValueError:
+        return None
+    # Normalize Unix seconds (from `stat -c %Y`) to nanoseconds so precision stays consistent
+    mtime_ns = mtime_raw * 1_000_000_000 if mtime_raw < 10**12 else mtime_raw
+    return (mtime_ns, size_bytes)
+
+
+def _cache_lookup(
+    scratch_dir: str,
+    session_id: int,
+    resolved: str,
+) -> dict[str, Any] | None:
+    cdir = _cache_dir_for(scratch_dir)
+    with _CACHE_LOCK:
+        bucket = _FILE_CACHE_INDEX.get(cdir)
+        if not bucket:
+            return None
+        entry = bucket.get((session_id, resolved))
+        return dict(entry) if entry is not None else None
+
+
+def _cache_touch_and_verify(
+    scratch_dir: str,
+    session_id: int,
+    resolved: str,
+    mtime_ns: int,
+    size_bytes: int,
+) -> str | None:
+    """If cached entry matches ``(mtime_ns, size_bytes)`` and exists on disk, touch LRU and return path."""
+    cdir = _cache_dir_for(scratch_dir)
+    key = (session_id, resolved)
+    with _CACHE_LOCK:
+        bucket = _FILE_CACHE_INDEX.get(cdir)
+        if not bucket or key not in bucket:
+            return None
+        entry = bucket[key]
+        local_path = entry["path"]
+        if entry["mtime_ns"] == mtime_ns and entry["size"] == size_bytes:
+            try:
+                if os.path.isfile(local_path) and os.path.getsize(local_path) == size_bytes:
+                    bucket.move_to_end(key)
+                    return local_path
+            except OSError:
+                pass
+        # Stale or missing on disk: evict entry cleanly
+        bucket.pop(key, None)
+        if _ACTIVE_CACHE_PATHS.get(local_path, 0) == 0:
+            with contextlib.suppress(OSError):
+                os.unlink(local_path)
+        return None
+
+
+def _cache_store_bytes(
+    scratch_dir: str,
+    session_id: int,
+    resolved: str,
+    mtime_ns: int,
+    data: bytes,
+    suffix: str = "",
+) -> str | None:
+    """Atomically store ``data`` into the bounded LRU cache and evict oldest entries over cap."""
+    size_bytes = len(data)
+    if size_bytes < FILE_CACHE_MIN_BYTES or size_bytes > FILE_CACHE_MAX_BYTES:
+        return None
+
+    cdir = _cache_dir_for(scratch_dir)
+    os.makedirs(cdir, exist_ok=True)
+    if not suffix:
+        _, ext = posixpath.splitext(resolved)
+        suffix = ext if ext and len(ext) <= 12 else ".bin"
+    target_path = os.path.join(
+        cdir, _cache_filename(session_id, resolved, mtime_ns, size_bytes, suffix)
+    )
+
+    # Atomic write via temporary file in the same cache directory
+    fd, tmp_path = tempfile.mkstemp(prefix=".tmp_cache_", suffix=suffix, dir=cdir)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        os.replace(tmp_path, target_path)
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_path)
+        return None
+
+    key = (session_id, resolved)
+    with _CACHE_LOCK:
+        bucket = _FILE_CACHE_INDEX.setdefault(cdir, OrderedDict())
+        old = bucket.pop(key, None)
+        if old is not None and old["path"] != target_path:
+            if _ACTIVE_CACHE_PATHS.get(old["path"], 0) == 0:
+                with contextlib.suppress(OSError):
+                    os.unlink(old["path"])
+        bucket[key] = {
+            "path": target_path,
+            "size": size_bytes,
+            "mtime_ns": mtime_ns,
+            "session_id": session_id,
+            "resolved": resolved,
+            "ts": time.monotonic(),
+        }
+        bucket.move_to_end(key)
+
+        # Enforce total <= FILE_CACHE_MAX_BYTES cap by evicting oldest inactive entries first
+        total_bytes = sum(e["size"] for e in bucket.values())
+        if total_bytes > FILE_CACHE_MAX_BYTES:
+            for ev_key in list(bucket.keys()):
+                if total_bytes <= FILE_CACHE_MAX_BYTES:
+                    break
+                if ev_key == key:
+                    continue
+                ev_entry = bucket[ev_key]
+                ev_path = ev_entry["path"]
+                if _ACTIVE_CACHE_PATHS.get(ev_path, 0) > 0:
+                    continue
+                bucket.pop(ev_key, None)
+                total_bytes -= ev_entry["size"]
+                with contextlib.suppress(OSError):
+                    os.unlink(ev_path)
+
+    return target_path
+
+
+def clear_file_cache(scratch_dir: str = "/tmp") -> int:
+    """Clear the serve-side file cache inside ``scratch_dir`` and return count of removed files."""
+    cdir = _cache_dir_for(scratch_dir)
+    removed = 0
+    with _CACHE_LOCK:
+        bucket = _FILE_CACHE_INDEX.pop(cdir, None)
+        if bucket:
+            for entry in bucket.values():
+                p = entry["path"]
+                if _ACTIVE_CACHE_PATHS.get(p, 0) == 0:
+                    with contextlib.suppress(OSError):
+                        os.unlink(p)
+                        removed += 1
+        if os.path.isdir(cdir):
+            for fn in os.listdir(cdir):
+                full = os.path.join(cdir, fn)
+                if _ACTIVE_CACHE_PATHS.get(full, 0) > 0:
+                    continue
+                with contextlib.suppress(OSError):
+                    if os.path.isdir(full):
+                        shutil.rmtree(full, ignore_errors=True)
+                    else:
+                        os.unlink(full)
+                        removed += 1
+            with contextlib.suppress(OSError):
+                os.rmdir(cdir)
+    return removed
+
+
+async def _fetch_and_maybe_cache(
     ctx: ToolContext,
     path: str,
     *,
+    suffix: str = "",
     max_bytes: int = DEFAULT_MAX_FETCH_BYTES,
-) -> tuple[bytes, str]:
-    """Pull a file from the task container over WebSocket, with >10 MB chunked fallback.
+) -> tuple[bytes | None, str | None, str, int]:
+    """Resolve a task file via bounded LRU cache or WebSocket/chunked transfer.
 
-    Returns ``(raw_bytes, resolved_posix_path)``.
+    Returns ``(raw_bytes_or_none, cached_local_path_or_none, resolved_posix_path, size_bytes)``.
+    When ``cached_local_path_or_none`` is non-None, the file resides in the serve-side
+    LRU cache and ``raw_bytes_or_none`` may be ``None`` (caller reads from disk if needed).
     """
     resolved = resolve_path(path, ctx.workdir)
+    session_id = id(ctx.session)
+
+    # 1. Fast path: if this path was previously cached in this session, validate (mtime_ns, size)
+    existing = _cache_lookup(ctx.scratch_dir, session_id, resolved)
+    stat_info: tuple[int, int] | None = None
+    if existing is not None:
+        stat_info = await _stat_task_file(ctx, resolved)
+        if stat_info is not None:
+            mtime_ns, size_bytes = stat_info
+            if size_bytes > max_bytes:
+                raise ValueError(
+                    f"{resolved} is {size_bytes:,} bytes, exceeding tool limit {max_bytes:,} bytes"
+                )
+            hit_path = _cache_touch_and_verify(
+                ctx.scratch_dir, session_id, resolved, mtime_ns, size_bytes
+            )
+            if hit_path is not None:
+                return None, hit_path, resolved, size_bytes
+
+    # 2. Try single-frame WebSocket read_file (<= 10 MiB)
     try:
         data = await ctx.session.read_file(resolved)
         if len(data) > max_bytes:
             raise ValueError(
                 f"{resolved} is {len(data):,} bytes, exceeding tool limit {max_bytes:,} bytes"
             )
-        return data, resolved
+        cached_path: str | None = None
+        if len(data) >= FILE_CACHE_MIN_BYTES:
+            if stat_info is None:
+                stat_info = await _stat_task_file(ctx, resolved)
+            if stat_info is not None and stat_info[1] == len(data):
+                cached_path = await asyncio.to_thread(
+                    _cache_store_bytes,
+                    ctx.scratch_dir,
+                    session_id,
+                    resolved,
+                    stat_info[0],
+                    data,
+                    suffix,
+                )
+        return data, cached_path, resolved, len(data)
     except Exception as exc:
         # Only fall back to chunked exec read when read_file rejected due to the 10 MB frame limit
         msg = str(exc).lower()
         if "10 mb" not in msg and "truncated" not in msg and "over the" not in msg:
             raise
 
-    # Chunked fallback via exec for large (>10 MiB) engineering files (PDF/DXF/IFC/ZIP)
+    # 3. Chunked fallback via exec for large (>10 MiB) engineering files (PDF/DXF/IFC/ZIP)
     qpath = shlex.quote(resolved)
-    size_res = await ctx.session.exec(
-        f"python3 -c 'import os,sys; print(os.path.getsize(sys.argv[1]))' {qpath}",
-        timeout_sec=30,
-    )
-    if size_res.get("exit_code", 1) != 0:
-        raise OSError(f"cannot stat {resolved}: {size_res.get('output', '').strip()}")
-    total_size = int(size_res["output"].strip().splitlines()[-1])
+    if stat_info is None:
+        stat_info = await _stat_task_file(ctx, resolved)
+    if stat_info is None:
+        raise OSError(f"cannot stat {resolved}")
+    mtime_ns, total_size = stat_info
     if total_size > max_bytes:
         raise ValueError(
             f"{resolved} is {total_size:,} bytes, exceeding serve-side cap {max_bytes:,} bytes"
         )
+
+    # Re-check cache in case another concurrent call or prior session stat matched
+    hit_path = _cache_touch_and_verify(ctx.scratch_dir, session_id, resolved, mtime_ns, total_size)
+    if hit_path is not None:
+        return None, hit_path, resolved, total_size
 
     chunks: list[bytes] = []
     offset = 0
@@ -309,7 +557,38 @@ async def fetch_file_bytes(
         raise OSError(
             f"chunked read incomplete on {resolved}: expected {total_size} bytes, got {len(combined)}"
         )
-    return combined, resolved
+
+    cached_path = await asyncio.to_thread(
+        _cache_store_bytes,
+        ctx.scratch_dir,
+        session_id,
+        resolved,
+        mtime_ns,
+        combined,
+        suffix,
+    )
+    return combined, cached_path, resolved, total_size
+
+
+async def fetch_file_bytes(
+    ctx: ToolContext,
+    path: str,
+    *,
+    max_bytes: int = DEFAULT_MAX_FETCH_BYTES,
+) -> tuple[bytes, str]:
+    """Pull a file from the task container over WebSocket, with >10 MB chunked fallback
+    and bounded serve-side LRU caching for files >= 1 MiB.
+
+    Returns ``(raw_bytes, resolved_posix_path)``.
+    """
+    data, cached_path, resolved, _ = await _fetch_and_maybe_cache(
+        ctx, path, max_bytes=max_bytes
+    )
+    if data is not None:
+        return data, resolved
+    assert cached_path is not None
+    raw = await asyncio.to_thread(Path(cached_path).read_bytes)
+    return raw, resolved
 
 
 @contextlib.asynccontextmanager
@@ -320,8 +599,26 @@ async def staged_task_file(
     suffix: str = "",
     max_bytes: int = DEFAULT_MAX_FETCH_BYTES,
 ) -> AsyncIterator[tuple[str, str, int]]:
-    """Pull a task-container file into ``ctx.scratch_dir`` and always delete it on exit."""
-    data, resolved = await fetch_file_bytes(ctx, path, max_bytes=max_bytes)
+    """Stage a task-container file inside ``ctx.scratch_dir`` (reusing bounded LRU cache
+    for files >= 1 MiB, and always deleting non-cached staging files in ``finally``)."""
+    data, cached_path, resolved, size_bytes = await _fetch_and_maybe_cache(
+        ctx, path, suffix=suffix, max_bytes=max_bytes
+    )
+    if cached_path is not None:
+        with _CACHE_LOCK:
+            _ACTIVE_CACHE_PATHS[cached_path] = _ACTIVE_CACHE_PATHS.get(cached_path, 0) + 1
+        try:
+            yield cached_path, resolved, size_bytes
+        finally:
+            with _CACHE_LOCK:
+                rem = _ACTIVE_CACHE_PATHS.get(cached_path, 1) - 1
+                if rem <= 0:
+                    _ACTIVE_CACHE_PATHS.pop(cached_path, None)
+                else:
+                    _ACTIVE_CACHE_PATHS[cached_path] = rem
+        return
+
+    assert data is not None
     os.makedirs(ctx.scratch_dir, exist_ok=True)
     if not suffix:
         _, ext = posixpath.splitext(resolved)

@@ -13,6 +13,7 @@ from aegis.tools.workspace import encode_image_for_vlm
 import taskbridge
 
 MCP_TOOL_RESULT_MAX_CHARS = 30_000
+SCHEMA_ECHO_MAX_CHARS = 2_000
 MAX_DISCOVERY_PROBES = 8
 DISCOVERY_SNIPPET_CHARS = 1_200
 DISCOVERY_TOTAL_CHARS = 8_000
@@ -575,7 +576,21 @@ class MCPManager:
           [],
           True,
       )
-    return await handle.call_tool(tool_def["name"], arguments)
+    text, images, is_err = await handle.call_tool(tool_def["name"], arguments)
+    if is_err and f"[Tool inputSchema for {name}]" not in text:
+      schema = tool_def.get("inputSchema")
+      if isinstance(schema, dict):
+        compact = json.dumps(
+            {k: v for k, v in schema.items() if k != "$schema"},
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        if len(compact) > SCHEMA_ECHO_MAX_CHARS:
+          compact = compact[: SCHEMA_ECHO_MAX_CHARS - 3] + "..."
+        suffix = f"\n[Tool inputSchema for {name}]: {compact}"
+        max_head = max(0, MCP_TOOL_RESULT_MAX_CHARS - len(suffix))
+        text = f"{_clip(text, max_head)}{suffix}"
+    return text, images, is_err
 
   @staticmethod
   def _is_safe_discovery_tool(tool_def: dict[str, Any]) -> bool:
