@@ -53,6 +53,11 @@ UNSUPPORTED_RE = re.compile(
     r"|extra inputs are not permitted|unexpected keyword",
     re.I,
 )
+RESPONSES_ONLY_RE = re.compile(
+    r"/v1/responses|not supported.{0,80} in /v1/chat/completions"
+    r"|function tools conflict with.{0,80}reasoning_effort",
+    re.I,
+)
 THINKING_SIGNATURE_RE = re.compile(
     r"(?:invalid\s+`?signature`?.{0,100}`?thinking`?"
     r"|`?thinking`?.{0,100}`?signature`?"
@@ -359,6 +364,10 @@ class Reply:
     if isinstance(details, dict):
       cached = details.get("cached_tokens")
     if cached is None:
+      in_details = usage.get("input_tokens_details")
+      if isinstance(in_details, dict):
+        cached = in_details.get("cached_tokens")
+    if cached is None:
       cached = usage.get("cache_read_input_tokens")
 
     if inp is not None:
@@ -401,8 +410,12 @@ class Reply:
 
 
 def _strip_internal_keys(message: dict[str, Any]) -> dict[str, Any]:
-  """Removes internal `_aegis_*` metadata keys before wire serialization."""
-  return {k: v for k, v in message.items() if not k.startswith("_aegis_")}
+  """Removes internal `_aegis_*` & Responses-only `output_items` before Chat Completions."""
+  return {
+      k: v
+      for k, v in message.items()
+      if not k.startswith("_aegis_") and k != "output_items"
+  }
 
 
 def _apply_cache_marker_to_message(msg: dict[str, Any]) -> dict[str, Any]:
@@ -578,6 +591,155 @@ def build_openai_payload(
   if spec.forbid_vertex_claude_params:
     for k in CLAUDE_FORBIDDEN_PARAMS:
       payload.pop(k, None)
+
+  return payload
+
+
+def build_responses_input(
+    messages: list[dict[str, Any]],
+) -> tuple[str, list[dict[str, Any]]]:
+  """Translates internal Chat-Completions-style messages to OpenAI Responses API.
+
+  Returns `(instructions, input_items)` where `system` messages are joined into
+  `instructions`, multimodal `image_url` blocks become `input_image` (with flat
+  string `image_url`), `tool` messages become `function_call_output`, and
+  assistant turns with saved `output_items` replay encrypted reasoning verbatim.
+  """
+  sys_parts: list[str] = []
+  items: list[dict[str, Any]] = []
+
+  for m in messages:
+    role = m.get("role")
+    if role == "system":
+      txt = m.get("content")
+      if isinstance(txt, str) and txt.strip():
+        sys_parts.append(txt)
+      continue
+
+    if role == "tool":
+      out = m.get("content")
+      items.append({
+          "type": "function_call_output",
+          "call_id": m.get("tool_call_id") or "call_0",
+          "output": (
+              out
+              if isinstance(out, str)
+              else json.dumps(out if out is not None else "", ensure_ascii=False)
+          ),
+      })
+      continue
+
+    if role == "assistant":
+      if isinstance(m.get("output_items"), list):
+        calls_iter = iter(m.get("tool_calls") or ())
+        for raw_item in m["output_items"]:
+          if not isinstance(raw_item, dict):
+            continue
+          item = copy.deepcopy(raw_item)
+          if item.get("type") == "function_call":
+            call = next(calls_iter, None)
+            if call:
+              fn = call.get("function") or {}
+              item["call_id"] = call.get("id") or item.get("call_id") or "call_0"
+              item["name"] = fn.get("name") or item.get("name") or ""
+              item["arguments"] = fn.get("arguments") or item.get("arguments") or "{}"
+          items.append(item)
+      else:
+        content = m.get("content")
+        if isinstance(content, str) and content:
+          items.append({"role": "assistant", "content": content})
+        for call in m.get("tool_calls") or ():
+          fn = call.get("function") or {}
+          items.append({
+              "type": "function_call",
+              "call_id": call.get("id") or "call_0",
+              "name": fn.get("name") or "",
+              "arguments": fn.get("arguments") or "{}",
+          })
+      continue
+
+    # role == "user"
+    content = m.get("content")
+    if isinstance(content, str):
+      items.append({"role": "user", "content": content})
+    elif isinstance(content, list):
+      parts: list[dict[str, Any]] = []
+      for part in content:
+        if not isinstance(part, dict):
+          continue
+        ptype = part.get("type")
+        if ptype == "text":
+          parts.append({"type": "input_text", "text": str(part.get("text") or "")})
+        elif ptype == "image_url":
+          img_obj = part.get("image_url")
+          url = (
+              img_obj.get("url")
+              if isinstance(img_obj, dict)
+              else (img_obj if isinstance(img_obj, str) else "")
+          )
+          if url:
+            parts.append({"type": "input_image", "image_url": url})
+        elif ptype in ("input_text", "input_image"):
+          parts.append(copy.deepcopy(part))
+      if parts:
+        items.append({"role": "user", "content": parts})
+    else:
+      items.append({"role": "user", "content": str(content or "")})
+
+  return "\n\n".join(sys_parts), items
+
+
+def build_responses_payload(
+    *,
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]] | None,
+    spec: ModelSpec,
+    model_name: str,
+    max_output_tokens: int,
+    effort: str | None = None,
+    tool_choice: Any = "auto",
+    stream: bool = True,
+) -> dict[str, Any]:
+  """Builds an OpenAI `/v1/responses` JSON request payload."""
+  instructions, input_items = build_responses_input(messages)
+  clean_tools = sanitize_tools(tools, spec)
+
+  payload: dict[str, Any] = {
+      "model": model_name,
+      "input": input_items,
+      "max_output_tokens": int(max_output_tokens),
+      "stream": bool(stream),
+      "store": False,
+      "include": ["reasoning.encrypted_content"],
+  }
+  if instructions:
+    payload["instructions"] = instructions
+
+  if clean_tools:
+    resp_tools: list[dict[str, Any]] = []
+    for t in clean_tools:
+      fn = t.get("function") if isinstance(t, dict) else None
+      if not isinstance(fn, dict):
+        continue
+      resp_tools.append({
+          "type": "function",
+          "name": fn["name"],
+          "description": fn.get("description") or fn["name"],
+          "parameters": (
+              fn.get("parameters") or {"type": "object", "properties": {}}
+          ),
+          "strict": False,
+      })
+    if resp_tools:
+      payload["tools"] = resp_tools
+      tc = sanitize_tool_choice(tool_choice, spec, has_tools=True)
+      if tc is not None:
+        payload["tool_choice"] = tc
+
+  if effort and spec.effort_levels:
+    chosen = effort if effort in spec.effort_levels else spec.default_effort
+    if chosen:
+      payload["reasoning"] = {"effort": chosen}
 
   return payload
 
@@ -860,6 +1022,9 @@ class LLMClient:
     self.token_limit_param: str = "max_completion_tokens"
     self.effort_supported: bool = bool(cfg.spec.effort_levels)
     self._effort_cap: str | None = None
+    self.use_responses: bool = (
+        bool(cfg.spec.use_responses_api) and self.api_style == "openai"
+    )
 
     timeout = httpx.Timeout(connect=30.0, read=1200.0, write=60.0, pool=30.0)
     self._http = httpx.AsyncClient(timeout=timeout, transport=transport)
@@ -894,7 +1059,14 @@ class LLMClient:
       return url, headers
 
     base = self.cfg.model_base_url.rstrip("/")
-    if base.endswith("/chat/completions"):
+    if self.use_responses:
+      if base.endswith("/chat/completions"):
+        base = base[: -len("/chat/completions")]
+      if base.endswith("/responses"):
+        url = base
+      else:
+        url = f"{base}/responses"
+    elif base.endswith("/chat/completions"):
       url = base
     else:
       url = f"{base}/chat/completions"
@@ -922,6 +1094,16 @@ class LLMClient:
     if prompt:
       self.last_prompt_tokens = int(next(g for g in prompt.groups() if g))
     return bool(prompt and self.context_window)
+
+  def _use_responses(self, error: str) -> bool:
+    if (
+        self.use_responses
+        or self.api_style != "openai"
+        or not RESPONSES_ONLY_RE.search(error)
+    ):
+      return False
+    self.use_responses = True
+    return True
 
   def _use_max_tokens(self, error: str) -> bool:
     if (
@@ -1009,7 +1191,8 @@ class LLMClient:
         return True
       return False
     return (
-        self._use_max_tokens(error)
+        self._use_responses(error)
+        or self._use_max_tokens(error)
         or self._clamp_effort(error)
         or self._drop_effort(error)
         or self._shrink_output(error)
@@ -1034,6 +1217,17 @@ class LLMClient:
 
     if self.api_style == "anthropic":
       payload = build_anthropic_payload(
+          messages=messages,
+          tools=tools,
+          spec=self.spec,
+          model_name=self.model_name,
+          max_output_tokens=self.max_output,
+          effort=active_effort,
+          tool_choice=tool_choice,
+          stream=True,
+      )
+    elif self.use_responses:
+      payload = build_responses_payload(
           messages=messages,
           tools=tools,
           spec=self.spec,
@@ -1070,6 +1264,8 @@ class LLMClient:
           raise HTTPStatusError(resp.status_code, body_text)
         if self.api_style == "anthropic":
           await self._parse_anthropic_sse(resp, reply)
+        elif self.use_responses:
+          await self._parse_responses_sse(resp, reply)
         else:
           await self._parse_openai_sse(resp, reply)
 
@@ -1141,6 +1337,147 @@ class LLMClient:
       delta = choice.get("delta")
       if isinstance(delta, dict):
         reply.add_delta(delta)
+
+  def _populate_responses_reply(
+      self,
+      reply: Reply,
+      done: dict[str, Any],
+      fallback_items: list[dict[str, Any]],
+      *,
+      completed: bool,
+  ) -> None:
+    raw_output = done.get("output")
+    items = [
+        item
+        for item in (
+            raw_output
+            if isinstance(raw_output, list) and raw_output
+            else fallback_items
+        )
+        if isinstance(item, dict)
+    ]
+    if items:
+      reply.extra["output_items"] = items
+      assembled_text = "".join(
+          str(part.get("text") or "")
+          for item in items
+          if item.get("type") == "message"
+          for part in (item.get("content") or ())
+          if isinstance(part, dict) and part.get("type") == "output_text"
+      )
+      if assembled_text:
+        reply.text = assembled_text
+      fn_items = [i for i in items if i.get("type") == "function_call"]
+      if fn_items:
+        reply.calls.clear()
+        for idx, item in enumerate(fn_items):
+          reply.calls[idx] = {
+              "id": str(item.get("call_id") or item.get("id") or ""),
+              "name": str(item.get("name") or ""),
+              "arguments": str(item.get("arguments") or ""),
+              "extra": {},
+              "function_extra": {},
+          }
+    reply.update_usage(done.get("usage"))
+    if completed:
+      reply.finish = "tool_calls" if reply.calls else "stop"
+    else:
+      reason = (done.get("incomplete_details") or {}).get("reason")
+      reply.finish = "content_filter" if reason == "content_filter" else "length"
+
+  async def _parse_responses_sse(
+      self, resp: httpx.Response, reply: Reply
+  ) -> None:
+    content_type = (resp.headers.get("content-type") or "").lower()
+    if "application/json" in content_type:
+      data = json.loads((await resp.aread()).decode("utf-8", "replace"))
+      if data.get("error"):
+        raise classify_stream_error(data["error"])
+      status = str(data.get("status") or "completed")
+      if status == "failed":
+        reply.update_usage(data.get("usage"))
+        raise classify_stream_error(data.get("error") or data)
+      self._populate_responses_reply(
+          reply, data, [], completed=(status == "completed")
+      )
+      return
+
+    done_items: list[dict[str, Any]] = []
+    calls_by_item_id: dict[str, int] = {}
+
+    async for line in resp.aiter_lines():
+      if not line or line.startswith(":"):
+        continue
+      if not line.startswith("data:"):
+        continue
+      raw = line[5:].strip()
+      if not raw:
+        continue
+      if raw == "[DONE]":
+        break
+      try:
+        event = json.loads(raw)
+      except ValueError:
+        continue
+      if not isinstance(event, dict):
+        continue
+      etype = str(event.get("type") or "")
+      if etype == "response.output_text.delta":
+        delta = event.get("delta")
+        if isinstance(delta, str):
+          reply.text += delta
+      elif etype == "response.output_item.added":
+        item = event.get("item")
+        if isinstance(item, dict) and item.get("type") == "function_call":
+          idx = len(reply.calls)
+          item_id = str(item.get("id") or "")
+          if item_id:
+            calls_by_item_id[item_id] = idx
+          reply.calls[idx] = {
+              "id": str(item.get("call_id") or item_id or ""),
+              "name": str(item.get("name") or ""),
+              "arguments": str(item.get("arguments") or ""),
+              "extra": {},
+              "function_extra": {},
+          }
+      elif etype == "response.function_call_arguments.delta":
+        item_id = str(event.get("item_id") or "")
+        delta = event.get("delta") or ""
+        if item_id in calls_by_item_id and isinstance(delta, str):
+          reply.calls[calls_by_item_id[item_id]]["arguments"] += delta
+      elif etype == "response.output_item.done":
+        item = event.get("item")
+        if isinstance(item, dict):
+          done_items.append(item)
+          if item.get("type") == "function_call":
+            item_id = str(item.get("id") or "")
+            idx = calls_by_item_id.get(item_id, len(reply.calls))
+            if item_id:
+              calls_by_item_id[item_id] = idx
+            reply.calls[idx] = {
+                "id": str(item.get("call_id") or item_id or ""),
+                "name": str(item.get("name") or ""),
+                "arguments": str(item.get("arguments") or ""),
+                "extra": {},
+                "function_extra": {},
+            }
+      elif etype in ("error", "response.failed"):
+        resp_obj = event.get("response") if isinstance(event.get("response"), dict) else {}
+        reply.update_usage(resp_obj.get("usage"))
+        err = resp_obj.get("error") or event.get("error") or event
+        classified = classify_stream_error(err)
+        if isinstance(classified, StreamCut):
+          classified.reply = reply
+        raise classified
+      elif etype in ("response.completed", "response.incomplete"):
+        done = event.get("response") if isinstance(event.get("response"), dict) else {}
+        self._populate_responses_reply(
+            reply,
+            done,
+            done_items,
+            completed=(etype == "response.completed"),
+        )
+        break
 
   async def _parse_anthropic_sse(
       self, resp: httpx.Response, reply: Reply

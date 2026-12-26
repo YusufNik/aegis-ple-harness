@@ -150,6 +150,7 @@ class ContextManager:
       tokens += len(str(msg["reasoning_content"])) // 4
     if msg.get("_aegis_images"):
       tokens += IMAGE_TOKEN_ESTIMATE * len(msg["_aegis_images"])
+    # Intentionally skip `output_items` (OpenAI Responses encrypted reasoning)
     return max(4, tokens)
 
   def estimate_tokens(self, messages: list[dict[str, Any]]) -> int:
@@ -438,11 +439,14 @@ class ContextManager:
     }
 
     kept = [dict(m) for m in messages[cut:]]
-    # Prefix before `kept` was rewritten by compaction: drop Claude thinking_blocks
-    # on kept assistant turns to prevent signature/prefix mismatch errors.
+    # Prefix before `kept` was rewritten by compaction:
+    # - drop Claude thinking_blocks on kept assistant turns (prefix signature mismatch)
+    # - drop stale OpenAI Responses `output_items` (preserving `content` + `tool_calls`
+    #   so function_call <-> function_call_output pairing remains 100% valid!)
     for m in kept:
       if m.get("role") == "assistant":
         drop_thinking(m)
+        m.pop("output_items", None)
 
     replaced = cut - 2
     messages[:] = [messages[0], merged_user] + kept

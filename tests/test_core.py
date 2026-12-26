@@ -23,6 +23,8 @@ from aegis.llm_client import (
     append_tool_results,
     build_anthropic_payload,
     build_openai_payload,
+    build_responses_input,
+    build_responses_payload,
     parse_tool_arguments,
 )
 from aegis.mcp_client import (
@@ -1778,15 +1780,16 @@ def test_openai_gpt5_specs_payload_and_xhigh_clamp_remedy() -> None:
     def handler(req: httpx.Request) -> httpx.Response:
       body = json.loads(req.content.decode())
       seen.append(body)
-      if body.get("reasoning_effort") == "xhigh":
+      eff = body.get("reasoning_effort") or (body.get("reasoning") or {}).get("effort")
+      if eff == "xhigh":
         return httpx.Response(
             400,
             text="Invalid value: 'xhigh'. Supported values are: 'low', 'medium', 'high'.",
         )
       sse = (
-          'data: {"choices":[{"delta":{"content":"gpt55-ok"},"finish_reason":"stop"}],'
-          '"usage":{"prompt_tokens":100,"completion_tokens":10}}\n\n'
-          "data: [DONE]\n\n"
+          'data: {"type":"response.completed","response":{"status":"completed",'
+          '"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"gpt55-ok"}]}],'
+          '"usage":{"input_tokens":100,"output_tokens":10,"input_tokens_details":{"cached_tokens":40}}}}\n\n'
       )
       return httpx.Response(
           200, headers={"content-type": "text/event-stream"}, content=sse.encode()
@@ -1808,10 +1811,235 @@ def test_openai_gpt5_specs_payload_and_xhigh_clamp_remedy() -> None:
 
     assert rep.text == "gpt55-ok"
     assert len(seen) == 2
-    assert seen[0]["reasoning_effort"] == "xhigh"
-    assert seen[1]["reasoning_effort"] == "high"
+    assert seen[0]["reasoning"]["effort"] == "xhigh"
+    assert seen[1]["reasoning"]["effort"] == "high"
 
   asyncio.run(_test_clamp())
+
+
+def test_v28_openai_responses_api_transport_vision_reasoning_and_sse() -> None:
+  """Verifies OpenAI /v1/responses routing, input_image vision, encrypted reasoning round-trip, SSE & compaction."""
+  # 1. Routing scope: ONLY OpenAI gpt-5.4+/5.5/5.6*/6* enable use_responses_api; Gemini/Claude/gpt-oss untouched!
+  for on_id in (
+      "openai/gpt-6.3-astra",
+      "openai/gpt-6.2-sol",
+      "openai/gpt-5.6-sol",
+      "openai/gpt-5.5",
+      "openai/gpt-5.4",
+      "openai/gpt-5.4-mini",
+  ):
+    assert resolve_model_spec(on_id).use_responses_api is True
+  for off_id in (
+      "google-cloud/gemini-4-neon",
+      "google-cloud/gemini-helium",
+      "google-cloud/claude-opus-5-5",
+      "google-cloud/gpt-oss-120b",
+  ):
+    assert resolve_model_spec(off_id).use_responses_api is False
+
+  # 2. Request builder: instructions, flat tools, input_image, function_call_output, encrypted reasoning replay
+  png_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\nfake").decode()
+  spec = resolve_model_spec("openai/gpt-6.3-astra")
+  msgs = [
+      {"role": "system", "content": "Be a licensed PE."},
+      {"role": "user", "content": "Check drawing."},
+      {
+          "role": "assistant",
+          "content": "Checking.",
+          "output_items": [
+              {"type": "reasoning", "id": "rs_1", "encrypted_content": "ENC_BLOB_XYZ"},
+              {"type": "function_call", "call_id": "call_1", "name": "render_pdf_page", "arguments": '{"page":1}'},
+          ],
+          "tool_calls": [
+              {"id": "call_1", "type": "function", "function": {"name": "render_pdf_page", "arguments": '{"page": 1}'}}
+          ],
+      },
+      {"role": "tool", "tool_call_id": "call_1", "content": "Rendered page 1"},
+      {
+          "role": "user",
+          "_aegis_visual": True,
+          "content": [
+              {"type": "text", "text": "[Visual inspection: sheet A1]"},
+              {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{png_b64}"}},
+          ],
+      },
+  ]
+  payload = build_responses_payload(
+      messages=msgs,
+      tools=_sample_tools(),
+      spec=spec,
+      model_name="gpt-6.3-astra",
+      max_output_tokens=65_536,
+      effort="xhigh",
+      tool_choice="auto",
+  )
+  assert payload["instructions"] == "Be a licensed PE."
+  assert payload["store"] is False
+  assert payload["include"] == ["reasoning.encrypted_content"]
+  assert payload["reasoning"] == {"effort": "xhigh"}
+  assert payload["max_output_tokens"] == 65_536
+  assert payload["tools"][0]["type"] == "function" and payload["tools"][0]["name"] == "read_file"
+  assert payload["tools"][0]["strict"] is False
+  inp = payload["input"]
+  assert any(i.get("type") == "reasoning" and i.get("encrypted_content") == "ENC_BLOB_XYZ" for i in inp)
+  assert any(i.get("type") == "function_call" and i.get("arguments") == '{"page": 1}' for i in inp)
+  assert any(i.get("type") == "function_call_output" and i.get("call_id") == "call_1" for i in inp)
+  vis_user = inp[-1]
+  assert vis_user["role"] == "user"
+  assert vis_user["content"][0] == {"type": "input_text", "text": "[Visual inspection: sheet A1]"}
+  assert vis_user["content"][1] == {
+      "type": "input_image",
+      "image_url": f"data:image/png;base64,{png_b64}",
+  }
+
+  # 3. Streaming SSE: parallel tool calls, encrypted reasoning round-trip, cached_tokens usage, incomplete -> length
+  async def _test_sse_and_autoswitch() -> None:
+    seen_urls: list[str] = []
+    seen_bodies: list[dict[str, Any]] = []
+    step = {"n": 0}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+      seen_urls.append(str(req.url))
+      seen_bodies.append(json.loads(req.content.decode()))
+      step["n"] += 1
+      if step["n"] == 1:
+        sse = (
+            'data: {"type":"response.output_text.delta","delta":"Running checks..."}\n\n'
+            'data: {"type":"response.output_item.added","item":{"type":"function_call","id":"fc_1","call_id":"call_a","name":"read_file","arguments":""}}\n\n'
+            'data: {"type":"response.function_call_arguments.delta","item_id":"fc_1","delta":"{\\"path\\":\\"a.txt\\"}"}\n\n'
+            'data: {"type":"response.output_item.done","item":{"type":"reasoning","id":"rs_9","encrypted_content":"ENC_TURN1"}}\n\n'
+            'data: {"type":"response.output_item.done","item":{"type":"function_call","id":"fc_1","call_id":"call_a","name":"read_file","arguments":"{\\"path\\":\\"a.txt\\"}"}}\n\n'
+            'data: {"type":"response.output_item.done","item":{"type":"function_call","id":"fc_2","call_id":"call_b","name":"bash","arguments":"{\\"command\\":\\"ls\\"}"}}\n\n'
+            'data: {"type":"response.completed","response":{"status":"completed","output":['
+            '{"type":"reasoning","id":"rs_9","encrypted_content":"ENC_TURN1"},'
+            '{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Running checks..."}]},'
+            '{"type":"function_call","id":"fc_1","call_id":"call_a","name":"read_file","arguments":"{\\"path\\":\\"a.txt\\"}"},'
+            '{"type":"function_call","id":"fc_2","call_id":"call_b","name":"bash","arguments":"{\\"command\\":\\"ls\\"}"}'
+            '],"usage":{"input_tokens":5000,"output_tokens":250,"input_tokens_details":{"cached_tokens":3200}}}}\n\n'
+        )
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse.encode())
+      # Turn 2: response.incomplete -> finish == "length"
+      sse2 = (
+          'data: {"type":"response.output_text.delta","delta":"Truncated output"}\n\n'
+          'data: {"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},'
+          '"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Truncated output"}]}],'
+          '"usage":{"input_tokens":6000,"output_tokens":65536,"input_tokens_details":{"cached_tokens":4500}}}}\n\n'
+      )
+      return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse2.encode())
+
+    cfg = HarnessConfig.from_env(
+        {"MODEL_NAME": "gpt-6.3-astra", "MODEL_BASE_URL": "https://api.openai.com/v1"}
+    )
+    sess = FakeSession()
+    llm = LLMClient(cfg, transport=httpx.MockTransport(handler))
+    try:
+      hist: list[dict[str, Any]] = [
+          {"role": "system", "content": "sys"},
+          {"role": "user", "content": "solve"},
+      ]
+      rep1 = await llm.complete(
+          messages=hist, tools=_sample_tools(), session=sess, phase="solve", effort="high"
+      )
+      assert seen_urls[0] == "https://api.openai.com/v1/responses"
+      assert rep1.finish == "tool_calls"
+      assert len(rep1.calls) == 2
+      assert sess.usages[0] == ("gpt-6.3-astra", 5000, 250, 3200)
+
+      hist.append(rep1.to_message())
+      hist.append({"role": "tool", "tool_call_id": "call_a", "content": "file a"})
+      hist.append({"role": "tool", "tool_call_id": "call_b", "content": "ls out"})
+
+      rep2 = await llm.complete(
+          messages=hist, tools=_sample_tools(), session=sess, phase="solve", effort="high"
+      )
+      assert rep2.finish == "length"
+      # Turn 2 input must replay encrypted_content from Turn 1 + both function_call_outputs!
+      t2_inp = seen_bodies[1]["input"]
+      assert any(i.get("type") == "reasoning" and i.get("encrypted_content") == "ENC_TURN1" for i in t2_inp)
+      assert sum(1 for i in t2_inp if i.get("type") == "function_call_output") == 2
+    finally:
+      await llm.aclose()
+
+    # 4. Auto-switch on Chat Completions 400 conflict message (without dropping reasoning_effort!)
+    auto_urls: list[str] = []
+
+    def auto_handler(req: httpx.Request) -> httpx.Response:
+      auto_urls.append(str(req.url))
+      if req.url.path.endswith("/chat/completions"):
+        return httpx.Response(
+            400,
+            text="On this model, function tools conflict with the requested 'reasoning_effort' in Chat Completions. Check /v1/responses.",
+        )
+      sse = (
+          'data: {"type":"response.completed","response":{"status":"completed",'
+          '"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"auto-switched"}]}],'
+          '"usage":{"input_tokens":50,"output_tokens":5}}}\n\n'
+      )
+      return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse.encode())
+
+    cfg_unk = HarnessConfig.from_env(
+        {"MODEL_NAME": "custom-reasoning-x", "MODEL_BASE_URL": "https://api.openai.com/v1"}
+    )
+    llm_unk = LLMClient(cfg_unk, transport=httpx.MockTransport(auto_handler))
+    try:
+      rep_auto = await llm_unk.complete(
+          messages=[{"role": "user", "content": "hi"}],
+          tools=_sample_tools(),
+          session=FakeSession(),
+          effort="high",
+      )
+      assert rep_auto.text == "auto-switched"
+      assert auto_urls == [
+          "https://api.openai.com/v1/chat/completions",
+          "https://api.openai.com/v1/responses",
+      ]
+      assert llm_unk.use_responses is True
+      assert llm_unk.effort_supported is True
+    finally:
+      await llm_unk.aclose()
+
+    # 5. Stage-2 compaction strips stale output_items while preserving function_call <-> output pairing!
+    cm = ContextManager(compact_at_tokens=500)
+    comp_msgs: list[dict[str, Any]] = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "task"},
+    ]
+    for i in range(6):
+      comp_msgs.append({
+          "role": "assistant",
+          "content": f"step {i}",
+          "output_items": [
+              {"type": "reasoning", "id": f"r{i}", "encrypted_content": f"ENC_{i}"},
+              {"type": "function_call", "call_id": f"cid_{i}", "name": "read_file", "arguments": "{}"},
+          ],
+          "tool_calls": [
+              {"id": f"cid_{i}", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}
+          ],
+      })
+      comp_msgs.append({"role": "tool", "tool_call_id": f"cid_{i}", "content": f"res {i}"})
+
+    def sum_handler(_req: httpx.Request) -> httpx.Response:
+      sse = (
+          'data: {"type":"response.completed","response":{"status":"completed",'
+          '"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Summary of steps 0-3."}]}],'
+          '"usage":{"input_tokens":200,"output_tokens":20}}}\n\n'
+      )
+      return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse.encode())
+
+    llm_s = LLMClient(cfg, transport=httpx.MockTransport(sum_handler))
+    try:
+      did, _ = await cm.stage2_summarize(comp_msgs, llm_s, FakeSession())
+      assert did is True
+    finally:
+      await llm_s.aclose()
+
+    _, post_comp_inp = build_responses_input(comp_msgs)
+    fc_ids = [i["call_id"] for i in post_comp_inp if i.get("type") == "function_call"]
+    fco_ids = [i["call_id"] for i in post_comp_inp if i.get("type") == "function_call_output"]
+    assert fc_ids and fc_ids == fco_ids
+    assert not any(i.get("type") == "reasoning" for i in post_comp_inp)
+
+  asyncio.run(_test_sse_and_autoswitch())
 
 
 def test_cancel_emits_done_within_10s_and_inflight_semaphore() -> None:

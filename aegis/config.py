@@ -24,6 +24,7 @@ class ModelSpec:
   preserve_thinking_blocks: bool = False
   forbid_vertex_claude_params: bool = False
   no_mid_convo_effort_change: bool = False
+  use_responses_api: bool = False
   input_price_per_m: float = 0.0
   cached_input_price_per_m: float = 0.0
   output_price_per_m: float = 0.0
@@ -163,6 +164,7 @@ MODEL_SPECS: dict[str, ModelSpec] = {
     "gpt-6.3-astra": ModelSpec(
         canonical_id="gpt-6.3-astra",
         family="openai",
+        use_responses_api=True,
         context_window=400_000,
         max_output_tokens=65_536,
         default_compact_at=200_000,
@@ -175,6 +177,7 @@ MODEL_SPECS: dict[str, ModelSpec] = {
     "gpt-5.5": ModelSpec(
         canonical_id="gpt-5.5",
         family="openai",
+        use_responses_api=True,
         context_window=400_000,
         max_output_tokens=32_768,
         default_compact_at=180_000,
@@ -187,6 +190,7 @@ MODEL_SPECS: dict[str, ModelSpec] = {
     "gpt-5.4": ModelSpec(
         canonical_id="gpt-5.4",
         family="openai",
+        use_responses_api=True,
         context_window=400_000,
         max_output_tokens=32_768,
         default_compact_at=180_000,
@@ -199,6 +203,7 @@ MODEL_SPECS: dict[str, ModelSpec] = {
     "gpt-5.4-mini": ModelSpec(
         canonical_id="gpt-5.4-mini",
         family="openai",
+        use_responses_api=True,
         context_window=400_000,
         max_output_tokens=32_768,
         default_compact_at=180_000,
@@ -310,6 +315,7 @@ def resolve_model_spec(model_name: str) -> ModelSpec:
     return ModelSpec(
         canonical_id=norm,
         family="openai",
+        use_responses_api=True,
         context_window=400_000,
         max_output_tokens=65_536,
         default_compact_at=200_000,
@@ -323,6 +329,7 @@ def resolve_model_spec(model_name: str) -> ModelSpec:
     return ModelSpec(
         canonical_id=norm,
         family="openai",
+        use_responses_api=True,
         context_window=400_000,
         max_output_tokens=32_768,
         default_compact_at=180_000,
