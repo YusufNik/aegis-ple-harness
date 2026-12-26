@@ -6,6 +6,7 @@ import asyncio
 import base64
 import dataclasses
 import json
+import random
 import re
 from typing import Any
 
@@ -15,9 +16,13 @@ import taskbridge
 MCP_TOOL_RESULT_MAX_CHARS = 30_000
 SCHEMA_ECHO_MAX_CHARS = 2_000
 MAX_DISCOVERY_PROBES = 8
+DISCOVERY_PROBE_TIMEOUT_SEC = 15.0
+DISCOVERY_TOTAL_TIMEOUT_SEC = 60.0
 DISCOVERY_SNIPPET_CHARS = 1_200
 DISCOVERY_TOTAL_CHARS = 8_000
 MCP_HANDSHAKE_TIMEOUT_SEC = 25.0
+MCP_FIND_MAX_SIGNATURES = 16
+MCP_FIND_MAX_FULL_SCHEMAS = 8
 
 AUTH_ERROR_RE = re.compile(
     r"\b(401|403|unauthenticated|unauthorized|invalid.?token|auth(?:entication)?"
@@ -25,16 +30,23 @@ AUTH_ERROR_RE = re.compile(
     re.I,
 )
 TRANSIENT_START_RE = re.compile(
-    r"\b(502|503|504|temporarily unavailable|connection reset|timed out)\b",
+    r"\b(500|502|503|504|temporarily unavailable|connection reset"
+    r"|connection refused|cannot connect|connect call failed|econnrefused"
+    r"|timed out|broken pipe|not ready|starting)\b",
     re.I,
 )
-SESSION_EXPIRED_RE = re.compile(
-    r"\b(404|410|session\s+(?:not\s+found|expired|invalid))\b",
+# Explicit MCP session-ID expiry messages (NEVER generic app "404" in JSON-RPC!)
+SESSION_EXPIRED_TEXT_RE = re.compile(
+    r"no\s+valid\s+session\s+id"
+    r"|session\s+(?:not\s+found|expired|invalid|terminated)"
+    r"|mcp-session-id"
+    r"|server\s+not\s+initialized",
     re.I,
 )
-# Strictly read-only, zero-required-arg discovery tool names
+# Unanchored service-prefix-tolerant read-only discovery tool names
+# Matches both `list_projects` and `openproject_list_projects` / `mail_list_emails`!
 READONLY_DISCOVERY_RE = re.compile(
-    r"^(?:list|get|fetch|show|whoami|current_user|status)"
+    r"(?:^|_)(?:list|get|fetch|show|whoami|current_user|status)"
     r"(?:_(?:projects|work_packages|issues|tasks|pages|wiki|wiki_pages|emails"
     r"|messages|inbox|mail|folders|files|channels|users|meetings|events"
     r"|calendar|boards|registers|documents|sites|spaces|info|status|me))?$",
@@ -54,8 +66,11 @@ MUTATING_VERBS = frozenset({
     "set",
     "add",
     "assign",
+    "unassign",
     "close",
+    "reopen",
     "approve",
+    "reject",
     "submit",
     "upload",
     "move",
@@ -69,6 +84,104 @@ MUTATING_VERBS = frozenset({
     "merge",
     "archive",
     "purge",
+    "reply",
+    "forward",
+    "append",
+    "insert",
+    "replace",
+    "save",
+    "complete",
+    "cancel",
+    "clear",
+    "transition",
+    "mark",
+    "publish",
+    "comment",
+    "invite",
+    "accept",
+    "decline",
+    "share",
+    "revoke",
+    "lock",
+    "unlock",
+    "reset",
+    "sync",
+    "trigger",
+    "import",
+    "restore",
+    "resolve",
+    "flag",
+    "unflag",
+    "star",
+    "pin",
+    "label",
+    "tag",
+    "subscribe",
+    "unsubscribe",
+    "dismiss",
+    "acknowledge",
+    "escalate",
+    "schedule",
+    "reschedule",
+    "book",
+    "enroll",
+    "register",
+    "unregister",
+    "enable",
+    "disable",
+    "start",
+    "stop",
+    "restart",
+    "kill",
+    "flush",
+    "drop",
+    "truncate",
+    "format",
+    "apply",
+    "install",
+    "uninstall",
+    "deploy",
+    "rollback",
+    "checkout",
+    "commit",
+    "push",
+})
+READONLY_VERBS = frozenset({
+    "get",
+    "list",
+    "read",
+    "search",
+    "find",
+    "fetch",
+    "show",
+    "query",
+    "inspect",
+    "describe",
+    "whoami",
+    "status",
+    "check",
+    "view",
+    "count",
+    "head",
+    "stat",
+    "exists",
+    "lookup",
+    "browse",
+    "dir",
+    "ls",
+    "cat",
+    "info",
+    "summary",
+    "health",
+    "ping",
+    "version",
+    "me",
+    "current",
+    "history",
+    "diff",
+    "preview",
+    "export",
+    "download",
 })
 DISCOVERY_SKIP_TOKENS = frozenset({"secret"})
 
@@ -86,17 +199,70 @@ def is_mutating_tool_name(name: str) -> bool:
 
 
 def is_tool_read_only(tool_def: dict[str, Any]) -> bool:
-  """Determines whether an MCP tool definition is safe in `read_only=True` mode.
+  """Strict read-only policy for `read_only=True` phases (Intake & Verifier).
 
-  Honors `annotations.readOnlyHint` when explicitly boolean; otherwise inspects
-  only the raw tool name (`tool_def["name"]`, never the server name).
+  1. Honors `annotations.readOnlyHint` verbatim when explicitly boolean.
+  2. Otherwise enforces a strict allowlist: ZERO tokens in `MUTATING_VERBS` AND
+     at least one token in `READONLY_VERBS`. Unknown/ambiguous tool names are
+     default-denied in read-only mode.
   """
   annotations = tool_def.get("annotations")
   if isinstance(annotations, dict) and isinstance(
       annotations.get("readOnlyHint"), bool
   ):
     return annotations["readOnlyHint"]
-  return not is_mutating_tool_name(str(tool_def.get("name") or ""))
+  raw_name = str(tool_def.get("name") or "")
+  tokens = set(_tokenize_tool_name(raw_name))
+  if tokens & MUTATING_VERBS:
+    return False
+  return bool(tokens & READONLY_VERBS)
+
+
+def _format_compact_schema(
+    schema: dict[str, Any], max_chars: int = SCHEMA_ECHO_MAX_CHARS
+) -> str:
+  """Formats a JSON schema placing `required` fields FIRST so truncation never hides them."""
+  if not isinstance(schema, dict):
+    return "{}"
+  ordered: dict[str, Any] = {}
+  if "type" in schema:
+    ordered["type"] = schema["type"]
+  if "required" in schema:
+    ordered["required"] = schema["required"]
+  props = schema.get("properties")
+  if isinstance(props, dict):
+    req_set = set(schema.get("required") or [])
+    ordered_props: dict[str, Any] = {}
+    for k in sorted(props.keys(), key=lambda x: (0 if x in req_set else 1, x)):
+      ordered_props[k] = props[k]
+    ordered["properties"] = ordered_props
+  for k, v in schema.items():
+    if k not in ("$schema", "type", "required", "properties"):
+      ordered[k] = v
+  compact = json.dumps(ordered, ensure_ascii=False, separators=(",", ":"))
+  if len(compact) > max_chars:
+    return compact[: max(0, max_chars - 3)] + "..."
+  return compact
+
+
+def _tool_signature(qname: str, tool_def: dict[str, Any]) -> str:
+  """Builds a concise 1-line signature showing required & optional params."""
+  schema = tool_def.get("inputSchema") or {}
+  props = schema.get("properties") if isinstance(schema, dict) else None
+  req = list(schema.get("required") or []) if isinstance(schema, dict) else []
+  req_set = set(req)
+  params: list[str] = []
+  if isinstance(props, dict):
+    for k in req:
+      if k in props:
+        params.append(f"{k}*")
+    for k in props:
+      if k not in req_set:
+        params.append(k)
+  desc = (tool_def.get("description") or "").strip().splitlines()[0][:120]
+  param_str = ", ".join(params[:10]) + ("..." if len(params) > 10 else "")
+  return f"{qname}({param_str}) — {desc}" if desc else f"{qname}({param_str})"
+
 
 MCP_CATALOG_TOOLS: list[dict[str, Any]] = [
     {
@@ -104,8 +270,9 @@ MCP_CATALOG_TOOLS: list[dict[str, Any]] = [
         "function": {
             "name": "mcp_find",
             "description": (
-                "Search the task's MCP tool catalog by name or keywords and "
-                "return full JSON parameter schemas for matching tools."
+                "Search the task's MCP tool catalog by name, keywords, or"
+                " parameter names and return signatures + JSON schemas"
+                " balanced across all connected servers."
             ),
             "parameters": {
                 "type": "object",
@@ -173,8 +340,14 @@ def _clip(text: str, limit: int) -> str:
   )
 
 
-def _format_mcp_result(result: dict[str, Any]) -> tuple[str, list[dict[str, str]], bool]:
-  """Formats an MCP `tools/call` result into `(text, images, is_error)`."""
+def _format_mcp_result(
+    result: dict[str, Any],
+) -> tuple[str, list[dict[str, str]], bool]:
+  """Formats an MCP `tools/call` result into `(text, images, is_error)`.
+
+  Preserves `structuredContent` alongside text content so terse `"ok"` text
+  never hides structured JSON fields!
+  """
   is_error = bool(result.get("isError"))
   parts: list[str] = []
   images: list[dict[str, str]] = []
@@ -216,13 +389,31 @@ def _format_mcp_result(result: dict[str, Any]) -> tuple[str, list[dict[str, str]
         parts.append(json.dumps(item, ensure_ascii=False))
 
   structured = result.get("structuredContent")
-  if structured is not None and not parts:
-    parts.append(json.dumps(structured, ensure_ascii=False))
+  if structured is not None:
+    s_json = json.dumps(structured, ensure_ascii=False)
+    existing = "\n".join(p for p in parts if p).strip()
+    if not existing:
+      parts.append(s_json)
+    elif s_json not in existing:
+      parts.append(f"[structuredContent]\n{s_json}")
   elif not parts and result:
     parts.append(json.dumps(result, ensure_ascii=False))
 
   text = "\n".join(p for p in parts if p) or "(empty MCP result)"
   return _clip(text, MCP_TOOL_RESULT_MAX_CHARS), images, is_error
+
+
+def _is_confirmed_session_expiry(
+    exc: BaseException, *, had_session_id: bool
+) -> bool:
+  """True ONLY for genuine MCP Streamable-HTTP session expiry (never app 404)."""
+  err = str(exc)
+  if SESSION_EXPIRED_TEXT_RE.search(err):
+    return True
+  if isinstance(exc, taskbridge.MCPError) and exc.is_http_error:
+    if exc.status_code in (404, 410) and had_session_id:
+      return True
+  return False
 
 
 @dataclasses.dataclass
@@ -233,15 +424,20 @@ class MCPServerHandle:
   name: str
   url: str
   timeout_sec: int = 180
+  startup_retry_waits: tuple[float, ...] = (1.0, 2.0, 4.0, 8.0, 15.0)
   client: taskbridge.MCPClient | None = None
   tools: list[dict[str, Any]] = dataclasses.field(default_factory=list)
   init_error: str | None = None
   auth_warning: str | None = None
+  _reinit_lock: asyncio.Lock = dataclasses.field(
+      default_factory=asyncio.Lock, repr=False
+  )
 
   async def start(self) -> None:
-    """Initializes Streamable HTTP session with 25s timeout & 1 retry on 503."""
+    """Initializes Streamable HTTP session with boot retries on transient errors."""
     last_err: str | None = None
-    for attempt in range(2):
+    max_attempts = 1 + len(self.startup_retry_waits)
+    for attempt in range(max_attempts):
       self.client = taskbridge.MCPClient(
           self.session,
           self.url,
@@ -269,8 +465,15 @@ class MCPServerHandle:
             else str(exc)
         )
         last_err = err
-        if attempt == 0 and TRANSIENT_START_RE.search(err):
-          await asyncio.sleep(1.0)
+        if AUTH_ERROR_RE.search(err):
+          break
+        if attempt < len(self.startup_retry_waits) and (
+            isinstance(exc, asyncio.TimeoutError)
+            or TRANSIENT_START_RE.search(err)
+        ):
+          base_wait = self.startup_retry_waits[attempt]
+          jitter = base_wait * random.uniform(0.8, 1.2)
+          await asyncio.sleep(jitter)
           continue
         break
 
@@ -285,9 +488,18 @@ class MCPServerHandle:
       )
 
   async def call_tool(
-      self, tool_name: str, arguments: dict[str, Any]
+      self,
+      tool_name: str,
+      arguments: dict[str, Any],
+      *,
+      allow_session_replay: bool = False,
   ) -> tuple[str, list[dict[str, str]], bool]:
-    """Invokes `tool_name`, recovering gracefully from session expiry & 401s."""
+    """Invokes `tool_name` with safe session-expiry recovery & 401 guidance.
+
+    Only replays a call after session re-initialization when
+    `allow_session_replay=True` (verified read-only tools); mutating calls are
+    NEVER auto-replayed to prevent duplicate side effects.
+    """
     if self.client is None:
       await self.start()
       if self.client is None or self.init_error:
@@ -298,6 +510,7 @@ class MCPServerHandle:
         )
 
     for attempt in range(2):
+      had_session_id = bool(self.client.headers.get("Mcp-Session-Id"))
       try:
         res = await self.client.call_tool(tool_name, arguments)
         text, images, is_err = _format_mcp_result(res)
@@ -313,14 +526,26 @@ class MCPServerHandle:
         raise
       except Exception as exc:  # pylint: disable=broad-exception-caught
         err = str(exc)
-        if attempt == 0 and SESSION_EXPIRED_RE.search(err):
-          # Re-initialize expired Mcp-Session-Id once
-          self.client.headers.pop("Mcp-Session-Id", None)
-          try:
-            await self.client.initialize()
+        if attempt == 0 and _is_confirmed_session_expiry(
+            exc, had_session_id=had_session_id
+        ):
+          async with self._reinit_lock:
+            self.client.headers.pop("Mcp-Session-Id", None)
+            try:
+              await self.client.initialize()
+            except Exception:  # pylint: disable=broad-exception-caught
+              pass
+          if allow_session_replay:
             continue
-          except Exception:  # pylint: disable=broad-exception-caught
-            pass
+          return (
+              f"MCP session expired during non-read-only call"
+              f" {self.name}/{tool_name} ({err[:240]}). Session has been"
+              " re-initialized, but this write was NOT auto-replayed to"
+              " prevent duplicate mutations — read back live state before"
+              " retrying if needed.",
+              [],
+              True,
+          )
         if AUTH_ERROR_RE.search(err):
           return (
               f"MCP auth error on {self.name}/{tool_name}: {err[:300]}\n"
@@ -334,6 +559,16 @@ class MCPServerHandle:
     return f"MCP error calling {self.name}/{tool_name}: exhausted retries", [], True
 
 
+def _stem_token(word: str) -> str:
+  if len(word) > 4 and word.endswith("ies"):
+    return word[:-3] + "y"
+  if len(word) > 3 and word.endswith("es") and not word.endswith(("ses", "xes")):
+    return word[:-1]
+  if len(word) > 3 and word.endswith("s") and not word.endswith("ss"):
+    return word[:-1]
+  return word
+
+
 class MCPManager:
   """Hybrid MCP tool registry + automatic Phase-0 World Discovery."""
 
@@ -344,11 +579,13 @@ class MCPManager:
       direct_max_tools: int = 64,
       direct_max_bytes: int = 25_000,
       reserved_names: set[str] | None = None,
+      startup_retry_waits: tuple[float, ...] = (1.0, 2.0, 4.0, 8.0, 15.0),
   ):
     self.session = session
     self.direct_max_tools = direct_max_tools
     self.direct_max_bytes = direct_max_bytes
     self.reserved_names: set[str] = set(reserved_names or ())
+    self._startup_retry_waits = startup_retry_waits
 
     self.servers: list[MCPServerHandle] = []
     # qualified_name -> (MCPServerHandle, tool_dict)
@@ -358,37 +595,14 @@ class MCPManager:
     self._prompt_section: str = ""
     self.world_discovery_report: str = ""
 
-  async def connect_all(self) -> str:
-    """Connects all task MCP servers and selects direct vs catalog mode."""
-    specs = list(getattr(self.session, "mcp_servers", None) or [])
-    if not specs:
-      self.mode = "none"
-      self._exposed_tools = []
-      self._prompt_section = ""
-      return ""
-
+  async def _rebuild_registry(self) -> str:
+    """Rebuilds `tools_map`, direct/catalog mode, and prompt summary."""
     taken = set(self.reserved_names)
+    self.tools_map = {}
     auth_notes: list[str] = []
 
-    handles: list[MCPServerHandle] = []
-    for idx, spec in enumerate(specs):
-      if not isinstance(spec, dict) or not spec.get("url"):
-        continue
-      name = str(spec.get("name") or f"mcp{idx + 1}")
-      handles.append(
-          MCPServerHandle(session=self.session, name=name, url=str(spec["url"]))
-      )
-
-    if handles:
-      await asyncio.gather(*(h.start() for h in handles))
-
-    for handle in handles:
-      self.servers.append(handle)
+    for handle in self.servers:
       if handle.init_error:
-        await self.session.log(
-            f"mcp: server '{handle.name}' ({handle.url}) init issue:"
-            f" {handle.init_error[:200]}"
-        )
         if handle.auth_warning:
           auth_notes.append(handle.auth_warning)
         continue
@@ -397,16 +611,11 @@ class MCPManager:
         qname = _unique_tool_name(raw, taken)
         taken.add(qname)
         self.tools_map[qname] = (handle, tool)
-      await self.session.log(
-          f"mcp: connected '{handle.name}' ({len(handle.tools)} tools)"
-      )
 
     if not self.tools_map:
       self.mode = "none"
       self._exposed_tools = []
-      self._prompt_section = (
-          "\n".join(auth_notes) if auth_notes else ""
-      )
+      self._prompt_section = "\n".join(auth_notes) if auth_notes else ""
       return self._prompt_section
 
     direct_defs = [
@@ -469,14 +678,66 @@ class MCPManager:
     )
     return self._prompt_section
 
+  async def connect_all(self) -> str:
+    """Connects all task MCP servers and selects direct vs catalog mode."""
+    specs = list(getattr(self.session, "mcp_servers", None) or [])
+    if not specs:
+      self.mode = "none"
+      self._exposed_tools = []
+      self._prompt_section = ""
+      return ""
+
+    handles: list[MCPServerHandle] = []
+    for idx, spec in enumerate(specs):
+      if not isinstance(spec, dict) or not spec.get("url"):
+        continue
+      name = str(spec.get("name") or f"mcp{idx + 1}")
+      handles.append(
+          MCPServerHandle(
+              session=self.session,
+              name=name,
+              url=str(spec["url"]),
+              startup_retry_waits=self._startup_retry_waits,
+          )
+      )
+
+    if handles:
+      await asyncio.gather(*(h.start() for h in handles))
+
+    self.servers = handles
+    for handle in handles:
+      if handle.init_error:
+        await self.session.log(
+            f"mcp: server '{handle.name}' ({handle.url}) init issue:"
+            f" {handle.init_error[:200]}"
+        )
+      else:
+        await self.session.log(
+            f"mcp: connected '{handle.name}' ({len(handle.tools)} tools)"
+        )
+    return await self._rebuild_registry()
+
+  async def reconnect_failed(self) -> int:
+    """Retries any non-auth failed MCP servers (e.g. slow-booting world apps)."""
+    failed = [
+        h
+        for h in self.servers
+        if h.init_error and not AUTH_ERROR_RE.search(h.init_error)
+    ]
+    if not failed:
+      return 0
+    await asyncio.gather(*(h.start() for h in failed))
+    recovered = sum(1 for h in failed if not h.init_error)
+    if recovered:
+      await self._rebuild_registry()
+    return recovered
+
   def get_tool_definitions(self, read_only: bool = False) -> list[dict[str, Any]]:
     """Returns OpenAI function definitions to expose for MCP."""
     if not self._exposed_tools:
       return []
     if not read_only:
       return list(self._exposed_tools)
-    # In read-only mode (Intake/Verifier), expose mcp_find/mcp_call (with
-    # read-only prompt guidance) or direct read-only tools.
     if self.mode == "catalog":
       return list(MCP_CATALOG_TOOLS)
     out = []
@@ -491,35 +752,93 @@ class MCPManager:
     return name in ("mcp_find", "mcp_call") or name in self.tools_map
 
   def find_tools(self, query: str) -> str:
-    """Searches the MCP tool catalog and returns full JSON schemas."""
+    """Searches the MCP catalog across names, descriptions & params balanced across servers."""
     words = [w for w in re.split(r"[^a-z0-9]+", (query or "").lower()) if w]
+    stems = {_stem_token(w) for w in words}
+    q_stripped = (query or "").strip().lower()
 
-    def _score(item: tuple[str, tuple[MCPServerHandle, dict[str, Any]]]) -> int:
+    def _score(
+        item: tuple[str, tuple[MCPServerHandle, dict[str, Any]]],
+    ) -> int:
       qname, (_, t) = item
       qlow = qname.lower()
-      haystack = f"{qlow} {(t.get('description') or '').lower()}"
-      return (
-          (query.strip().lower() == qlow) * 100
-          + sum(w in qlow for w in words) * 3
+      desc_low = (t.get("description") or "").lower()
+      props = (t.get("inputSchema") or {}).get("properties") or {}
+      param_low = (
+          " ".join(str(k).lower() for k in props.keys())
+          if isinstance(props, dict)
+          else ""
+      )
+      haystack = f"{qlow} {desc_low} {param_low}"
+      hay_stems = {
+          _stem_token(tok)
+          for tok in re.split(r"[^a-z0-9]+", haystack)
+          if tok
+      }
+      score = (
+          (q_stripped == qlow) * 100
+          + sum(w in qlow for w in words) * 4
+          + sum(w in param_low for w in words) * 2
           + sum(w in haystack for w in words)
+          + sum(s in hay_stems for s in stems) * 2
       )
+      return score
 
-    ranked = sorted(self.tools_map.items(), key=_score, reverse=True)
-    best = [item for item in ranked[:8] if _score(item) > 0]
-    if not best:
+    scored = [(item, _score(item)) for item in self.tools_map.items()]
+    matched = [(it, sc) for it, sc in scored if sc > 0]
+    if not matched:
       sample = ", ".join(list(self.tools_map.keys())[:25])
-      return (
-          f"no MCP tool matched {query!r}. Sample available tools: {sample}"
-      )
+      return f"no MCP tool matched {query!r}. Sample available tools: {sample}"
 
-    entries = [
-        f"{qname}: {(t.get('description') or '')[:400]}\n"
-        f"parameters: {json.dumps(t.get('inputSchema') or {}, ensure_ascii=False)}"
-        for qname, (_, t) in best
+    # Group by server and select round-robin so one noisy server never crowds out others
+    by_srv: dict[str, list[tuple[tuple[str, tuple[MCPServerHandle, dict[str, Any]]], int]]] = {}
+    for item, sc in sorted(matched, key=lambda x: (-x[1], x[0][0])):
+      srv_name = item[1][0].name
+      by_srv.setdefault(srv_name, []).append((item, sc))
+
+    # Order servers by their top match score
+    srv_order = sorted(
+        by_srv.keys(), key=lambda s: (-by_srv[s][0][1], s)
+    )
+    selected: list[tuple[str, tuple[MCPServerHandle, dict[str, Any]]]] = []
+    idx = 0
+    while len(selected) < MCP_FIND_MAX_SIGNATURES:
+      progressed = False
+      for s in srv_order:
+        bucket = by_srv[s]
+        if idx < len(bucket):
+          selected.append(bucket[idx][0])
+          progressed = True
+          if len(selected) >= MCP_FIND_MAX_SIGNATURES:
+            break
+      if not progressed:
+        break
+      idx += 1
+
+    extra_count = max(0, len(matched) - len(selected))
+    sig_lines = [
+        f"- {_tool_signature(qname, t)}" for qname, (_, t) in selected
     ]
-    while len(entries) > 1 and len("\n\n".join(entries)) > MCP_TOOL_RESULT_MAX_CHARS:
-      entries.pop()
-    return "\n\n".join(entries)
+    header = (
+        f"Matched {len(matched)} MCP tool(s) across {len(by_srv)} server(s)"
+        + (f" (+{extra_count} more matching tools)" if extra_count else "")
+        + ":\n"
+        + "\n".join(sig_lines)
+    )
+
+    detail_entries = [
+        f"### {qname}\n{(t.get('description') or '')[:300]}\n"
+        f"parameters: {_format_compact_schema(t.get('inputSchema') or {}, max_chars=2400)}"
+        for qname, (_, t) in selected[:MCP_FIND_MAX_FULL_SCHEMAS]
+    ]
+    out_parts = [header, "\n\n".join(detail_entries)]
+    while (
+        len(detail_entries) > 1
+        and len("\n\n".join(out_parts)) > MCP_TOOL_RESULT_MAX_CHARS
+    ):
+      detail_entries.pop()
+      out_parts = [header, "\n\n".join(detail_entries)]
+    return "\n\n".join(out_parts)
 
   async def execute_mcp_tool(
       self, name: str, args: dict[str, Any], *, read_only: bool = False
@@ -545,7 +864,6 @@ class MCPManager:
     """Calls a qualified (or unambiguous raw) MCP tool by name."""
     entry = self.tools_map.get(name)
     if entry is None:
-      # Try matching raw tool name if unambiguous
       matches = [
           (q, val)
           for q, val in self.tools_map.items()
@@ -569,24 +887,21 @@ class MCPManager:
         )
 
     handle, tool_def = entry
-    if read_only and not is_tool_read_only(tool_def):
+    tool_is_ro = is_tool_read_only(tool_def)
+    if read_only and not tool_is_ro:
       return (
-          f"error: MCP tool {name} appears mutating and is blocked in read-only"
-          " verification/intake mode",
+          f"error: MCP tool {name} is not allowlisted as read-only and is"
+          " blocked in read-only verification/intake mode",
           [],
           True,
       )
-    text, images, is_err = await handle.call_tool(tool_def["name"], arguments)
+    text, images, is_err = await handle.call_tool(
+        tool_def["name"], arguments, allow_session_replay=tool_is_ro
+    )
     if is_err and f"[Tool inputSchema for {name}]" not in text:
       schema = tool_def.get("inputSchema")
       if isinstance(schema, dict):
-        compact = json.dumps(
-            {k: v for k, v in schema.items() if k != "$schema"},
-            ensure_ascii=False,
-            separators=(",", ":"),
-        )
-        if len(compact) > SCHEMA_ECHO_MAX_CHARS:
-          compact = compact[: SCHEMA_ECHO_MAX_CHARS - 3] + "..."
+        compact = _format_compact_schema(schema, max_chars=SCHEMA_ECHO_MAX_CHARS)
         suffix = f"\n[Tool inputSchema for {name}]: {compact}"
         max_head = max(0, MCP_TOOL_RESULT_MAX_CHARS - len(suffix))
         text = f"{_clip(text, max_head)}{suffix}"
@@ -594,7 +909,9 @@ class MCPManager:
 
   @staticmethod
   def _is_safe_discovery_tool(tool_def: dict[str, Any]) -> bool:
-    """True iff tool has a strictly read-only discovery name & no required args."""
+    """True iff tool is strictly read-only, matches discovery pattern & needs 0 args."""
+    if not is_tool_read_only(tool_def):
+      return False
     tname = str(tool_def.get("name") or "")
     tokens = set(_tokenize_tool_name(tname))
     if tokens & (MUTATING_VERBS | DISCOVERY_SKIP_TOKENS):
@@ -608,31 +925,41 @@ class MCPManager:
   async def run_world_discovery(
       self, *, enabled: bool = True, is_trivial: bool = False
   ) -> str:
-    """Automatic Phase-0 World Discovery across live MCP apps.
-
-    Safely probes read-only, zero-required-arg listing tools (e.g., OpenProject
-    projects/work packages, Wiki pages, Email inbox, Nextcloud files) with
-    graceful 401/auth recovery so a single auth error NEVER aborts the task.
-    """
+    """Automatic Phase-0 World Discovery balanced round-robin across all servers."""
     if not enabled or is_trivial or not self.servers:
       return ""
 
-    candidates: list[tuple[str, MCPServerHandle, dict[str, Any]]] = []
+    by_server: dict[str, list[tuple[str, MCPServerHandle, dict[str, Any]]]] = {}
     for qname, (handle, tool_def) in self.tools_map.items():
       if self._is_safe_discovery_tool(tool_def):
-        candidates.append((qname, handle, tool_def))
+        by_server.setdefault(handle.name, []).append((qname, handle, tool_def))
 
-    # Include any server-level auth/init warnings even if no tools loaded
     warnings: list[str] = [
         srv.auth_warning or f"Server '{srv.name}' unavailable: {srv.init_error}"
         for srv in self.servers
         if srv.init_error
     ]
 
-    if not candidates and not warnings:
+    if not by_server and not warnings:
       return ""
 
-    probes = candidates[:MAX_DISCOVERY_PROBES]
+    # Select up to MAX_DISCOVERY_PROBES round-robin across all servers
+    probes: list[tuple[str, MCPServerHandle, dict[str, Any]]] = []
+    srv_names = list(by_server.keys())
+    idx = 0
+    while len(probes) < MAX_DISCOVERY_PROBES and srv_names:
+      progressed = False
+      for sname in srv_names:
+        bucket = by_server[sname]
+        if idx < len(bucket):
+          probes.append(bucket[idx])
+          progressed = True
+          if len(probes) >= MAX_DISCOVERY_PROBES:
+            break
+      if not progressed:
+        break
+      idx += 1
+
     sem = asyncio.Semaphore(4)
     findings: list[str] = []
 
@@ -640,14 +967,35 @@ class MCPManager:
         qname: str, handle: MCPServerHandle, tool_def: dict[str, Any]
     ) -> tuple[str, str, bool]:
       async with sem:
-        text, _imgs, is_err = await handle.call_tool(tool_def["name"], {})
-        return qname, text, is_err
+        try:
+          text, _imgs, is_err = await asyncio.wait_for(
+              handle.call_tool(
+                  tool_def["name"], {}, allow_session_replay=True
+              ),
+              timeout=DISCOVERY_PROBE_TIMEOUT_SEC,
+          )
+          return qname, text, is_err
+        except asyncio.TimeoutError:
+          return (
+              qname,
+              f"discovery probe timed out after {DISCOVERY_PROBE_TIMEOUT_SEC}s",
+              True,
+          )
 
     if probes:
-      results = await asyncio.gather(
-          *(_probe(q, h, t) for q, h, t in probes),
-          return_exceptions=False,
-      )
+      try:
+        results = await asyncio.wait_for(
+            asyncio.gather(
+                *(_probe(q, h, t) for q, h, t in probes),
+                return_exceptions=False,
+            ),
+            timeout=DISCOVERY_TOTAL_TIMEOUT_SEC,
+        )
+      except asyncio.TimeoutError:
+        results = []
+        warnings.append(
+            f"Phase-0 discovery timed out after {DISCOVERY_TOTAL_TIMEOUT_SEC}s"
+        )
       for qname, text, is_err in results:
         snippet = _clip(text.strip(), DISCOVERY_SNIPPET_CHARS)
         if is_err:

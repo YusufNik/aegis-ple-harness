@@ -1,3 +1,3 @@
-"""AEGIS-PLE: Pareto-optimal engineering agent harness for PLE-Bench."""
+"""AEGIS-PLE: Pareto-optimal engineering agent harness for PLEBench."""
 
-__version__ = "1.0.0"
+__version__ = "3.0.0"

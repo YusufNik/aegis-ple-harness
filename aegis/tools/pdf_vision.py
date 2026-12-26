@@ -1,18 +1,23 @@
 """Serve-side PDF & multimodal engineering drawing tools (pymupdf + pdfplumber + pillow).
 
-Provides:
+All heavy native execution runs inside the killable, memory-bounded
+``aegis.tool_worker`` subprocess (zero eager native imports in the serve process):
+
 - ``inspect_pdf``: page count, dimensions, TOC, per-page text/table extraction,
-  full-document regex search, and vector/image/annotation diagnostics
-- ``render_pdf_page``: renders any PDF page (or normalized crop box up to 300 DPI)
-  or crops a raster image sheet into a native VLM ``ImageBlock``
-- ``extract_drawing_text``: extracts exact vector text spans with normalized
-  ``(x, y)`` coordinates, optional regex symbol takeoff counts, and indexed
-  overlapping grid tiling for dense raster/PDF engineering drawings
+  full-document regex search (ReDoS-safe via killable worker), and O(1) vector
+  stream/image/annotation diagnostics (never calls ``get_drawings()``).
+- ``render_pdf_page``: renders any PDF page (or normalized crop box) using an
+  exact fractional ``pymupdf.Matrix`` bounded by max side AND max total pixels
+  (immune to `/UserUnit` 4.8 GB RGB bombs!) into a native VLM ``ImageBlock``.
+- ``extract_drawing_text``: extracts vector text spans with normalized ``(x, y)``
+  coordinates (stripping ``TEXT_PRESERVE_IMAGES`` to avoid embedded-raster RAM
+  bloat), exact regex symbol takeoff counts via ``finditer().group(0)``, compact
+  pipe-delimited span output (2.0-2.7x fewer tokens), and overview-first indexed
+  overlapping grid tiling for dense raster/PDF drawings.
 """
 
 from __future__ import annotations
 
-import asyncio
 import io
 import math
 import posixpath
@@ -20,17 +25,15 @@ import re
 from collections import Counter
 from typing import Any
 
-import pymupdf
-import pdfplumber
-from PIL import Image, ImageDraw
-
+from aegis.tool_worker import WorkerExecutionError, run_in_worker
 from aegis.tools import ImageBlock, ToolContext, ToolResult
 from aegis.tools.workspace import (
     detect_image_mime,
     encode_image_for_vlm,
-    fetch_file_bytes,
+    encode_pil_image_for_vlm,
     json_result,
     staged_task_file,
+    strict_bool,
     validate_crop_box,
 )
 
@@ -40,20 +43,48 @@ _MAX_GRID_DIM = 6
 _MAX_AUTO_TILES = 4
 _MAX_RENDER_PIXELS_SIDE = 2400
 _MAX_FULL_PAGE_PIXELS_SIDE = 1600
+# Hard RGB pixel cap per render (6 MP RGB = ~18 MB uncompressed, prevents /UserUnit OOM!)
+_MAX_RENDER_TOTAL_PIXELS = 6_000_000
+_PDF_WORKER_TIMEOUT_SEC = 30.0
 
 
-def _capped_dpi(
+def _silence_mupdf(pymupdf_mod: Any) -> None:
+    """Suppress MuPDF font/structure stderr spam inside the worker."""
+    tools = getattr(pymupdf_mod, "TOOLS", None)
+    if tools is not None:
+        if hasattr(tools, "mupdf_display_errors"):
+            tools.mupdf_display_errors(False)
+        if hasattr(tools, "mupdf_display_warnings"):
+            tools.mupdf_display_warnings(False)
+
+
+def _compute_render_scale(
     requested_dpi: int,
     width_pt: float,
     height_pt: float,
     max_pixels_side: int = _MAX_RENDER_PIXELS_SIDE,
-) -> int:
-    """Cap render DPI so the longest pixel edge stays <= ``max_pixels_side`` (prevents OOM)."""
-    max_in = max(width_pt, height_pt) / 72.0
-    if max_in <= 1e-6:
-        return requested_dpi
-    max_safe_dpi = int(max_pixels_side / max_in)
-    return max(36, min(requested_dpi, max_safe_dpi))
+    max_total_pixels: int = _MAX_RENDER_TOTAL_PIXELS,
+) -> tuple[float, float, bool]:
+    """Compute exact fractional PyMuPDF scale factor bounded by side AND pixel area.
+
+    Unlike a fixed DPI floor (e.g. ``max(36, ...)``), fractional scaling guarantees
+    even giant ``/UserUnit`` architectural sheets (e.g. ``80,000 pt``) render safely
+    inside ``max_pixels_side`` and ``max_total_pixels`` without multi-GiB RGB OOM.
+
+    Returns ``(scale, effective_dpi, was_capped)``.
+    """
+    req_scale = float(requested_dpi) / 72.0
+    w_pt = max(1e-6, float(width_pt))
+    h_pt = max(1e-6, float(height_pt))
+    max_dim_pt = max(w_pt, h_pt)
+
+    side_scale = float(max_pixels_side) / max_dim_pt
+    area_scale = math.sqrt(float(max_total_pixels) / (w_pt * h_pt))
+    scale = min(req_scale, side_scale, area_scale)
+    # Guard against degenerate zero-pixel output on absurd aspect ratios
+    scale = max(scale, 1.0 / max_dim_pt)
+    eff_dpi = round(scale * 72.0, 2)
+    return scale, eff_dpi, (scale < req_scale - 1e-6)
 
 
 def _parse_page_list(pages: Any, page_count: int, default_max: int = 5) -> list[int]:
@@ -78,11 +109,17 @@ def _inspect_pdf_sync(
     resolved: str,
     size_bytes: int,
     pages_arg: Any,
-    compiled_re: re.Pattern[str] | None,
-    search_regex: Any,
+    search_regex: str | None,
     extract_tables: bool,
     max_chars_per_page: int,
 ) -> dict[str, Any]:
+    import pymupdf
+
+    _silence_mupdf(pymupdf)
+    compiled_re: re.Pattern[str] | None = (
+        re.compile(search_regex, re.IGNORECASE) if search_regex else None
+    )
+
     doc = pymupdf.open(local_path)
     try:
         page_count = doc.page_count
@@ -107,7 +144,6 @@ def _inspect_pdf_sync(
                 }
             )
 
-        # Full-document regex search if requested
         search_matches: list[dict[str, Any]] = []
         total_search_matches = 0
         matched_pages: set[int] = set()
@@ -129,7 +165,6 @@ def _inspect_pdf_sync(
                             }
                         )
 
-        # Decide which pages to extract text/diagnostics for
         if pages_arg is not None:
             target_pages = _parse_page_list(pages_arg, page_count)
         elif compiled_re is not None and matched_pages:
@@ -147,11 +182,11 @@ def _inspect_pdf_sync(
                 (a.type[1] if isinstance(a.type, tuple) and len(a.type) > 1 else str(a.type))
                 for a in annots
             )
+            # O(1) content-stream presence check (avoids pg.get_drawings() 750 MB CAD explosion!)
             try:
-                drawings = pg.get_drawings()
-                drawing_count = len(drawings)
+                has_vector = bool(pg.get_contents())
             except Exception:
-                drawing_count = -1
+                has_vector = False
 
             text_truncated = len(txt) > max_chars_per_page
             is_scanned = len(txt.strip()) < 25 and len(imgs) > 0
@@ -162,7 +197,7 @@ def _inspect_pdf_sync(
                     "text_truncated": text_truncated,
                     "text": txt[:max_chars_per_page],
                     "image_count": len(imgs),
-                    "drawing_path_count": drawing_count,
+                    "has_vector_content": has_vector,
                     "annotation_count": len(annots),
                     "annotation_types": dict(annot_types),
                     "is_likely_scanned": is_scanned,
@@ -171,8 +206,9 @@ def _inspect_pdf_sync(
     finally:
         doc.close()
 
-    # Optional pdfplumber structured table extraction (bounded to _MAX_TABLE_PAGES)
     if extract_tables and target_pages:
+        import pdfplumber
+
         table_pages = target_pages[:_MAX_TABLE_PAGES]
         tables_by_page: dict[int, list[list[list[str]]]] = {}
         with pdfplumber.open(local_path) as pdf:
@@ -215,42 +251,53 @@ async def handle_inspect_pdf(args: dict[str, Any], ctx: ToolContext) -> ToolResu
         return ToolResult(text="error: 'path' must be a non-empty string", is_error=True)
 
     search_regex = args.get("search_regex")
-    extract_tables = bool(args.get("extract_tables", False))
+    extract_tables = strict_bool(args.get("extract_tables", False), "extract_tables", default=False)
     max_chars_per_page = max(200, min(20_000, int(args.get("max_chars_per_page", 3500))))
 
-    compiled_re: re.Pattern[str] | None = None
+    search_str: str | None = None
     if search_regex:
+        search_str = str(search_regex)
         try:
-            compiled_re = re.compile(str(search_regex), re.IGNORECASE)
+            re.compile(search_str, re.IGNORECASE)
         except re.error as exc:
             return ToolResult(text=f"error: invalid search_regex: {exc}", is_error=True)
 
     async with staged_task_file(ctx, path, suffix=".pdf") as (local_path, resolved, size_bytes):
-        payload = await asyncio.to_thread(
-            _inspect_pdf_sync,
-            local_path,
-            resolved,
-            size_bytes,
-            args.get("pages"),
-            compiled_re,
-            search_regex,
-            extract_tables,
-            max_chars_per_page,
-        )
+        try:
+            payload = await run_in_worker(
+                "aegis.tools.pdf_vision:_inspect_pdf_sync",
+                local_path,
+                resolved,
+                size_bytes,
+                args.get("pages"),
+                search_str,
+                extract_tables,
+                max_chars_per_page,
+                timeout_sec=_PDF_WORKER_TIMEOUT_SEC,
+            )
+        except WorkerExecutionError as exc:
+            return json_result(
+                {"path": resolved, "status": "incomplete", "error": str(exc), "kind": exc.kind},
+                is_error=True,
+                metadata={"path": resolved, "incomplete": True, "kind": exc.kind},
+            )
 
     return json_result(payload, metadata={"path": resolved, "page_count": payload["page_count"]})
 
 
 def _render_pdf_page_sync(
-    data: bytes,
+    local_path: str,
     resolved: str,
     page_num: int,
     dpi: int,
     crop: tuple[float, float, float, float] | None,
 ) -> ToolResult:
-    # Support direct raster PNG/JPEG/GIF/WEBP files cleanly if caller passes an image sheet
-    mime = detect_image_mime(data)
+    with open(local_path, "rb") as fh:
+        head = fh.read(32)
+    mime = detect_image_mime(head)
     if mime is not None:
+        with open(local_path, "rb") as fh:
+            data = fh.read()
         label = (
             f"{posixpath.basename(resolved)}"
             if crop is None
@@ -268,8 +315,10 @@ def _render_pdf_page_sync(
             metadata={"path": resolved, "kind": "image_crop"},
         )
 
-    # Otherwise render from PDF via pymupdf
-    doc = pymupdf.open(stream=data, filetype="pdf")
+    import pymupdf
+
+    _silence_mupdf(pymupdf)
+    doc = pymupdf.open(local_path)
     try:
         if page_num < 1 or page_num > doc.page_count:
             return ToolResult(
@@ -278,7 +327,7 @@ def _render_pdf_page_sync(
             )
         pg = doc[page_num - 1]
         rect = pg.rect
-        clip_rect: pymupdf.Rect | None = None
+        clip_rect: Any = None
         if crop is not None:
             x0, y0, x1, y1 = crop
             clip_rect = pymupdf.Rect(
@@ -289,10 +338,14 @@ def _render_pdf_page_sync(
             )
         target_rect = clip_rect if clip_rect is not None else rect
         max_px = _MAX_RENDER_PIXELS_SIDE if crop is not None else _MAX_FULL_PAGE_PIXELS_SIDE
-        effective_dpi = _capped_dpi(
-            dpi, float(target_rect.width), float(target_rect.height), max_pixels_side=max_px
+        scale, effective_dpi, dpi_capped = _compute_render_scale(
+            dpi,
+            float(target_rect.width),
+            float(target_rect.height),
+            max_pixels_side=max_px,
         )
-        pix = pg.get_pixmap(dpi=effective_dpi, clip=clip_rect, alpha=False)
+        mat = pymupdf.Matrix(scale, scale)
+        pix = pg.get_pixmap(matrix=mat, clip=clip_rect, alpha=False)
         png_bytes = pix.tobytes("png")
         page_count = doc.page_count
         page_w_pt, page_h_pt = float(rect.width), float(rect.height)
@@ -318,7 +371,7 @@ def _render_pdf_page_sync(
             "page_size_pt": [round(page_w_pt, 1), round(page_h_pt, 1)],
             "requested_dpi": dpi,
             "dpi": effective_dpi,
-            "dpi_capped": effective_dpi < dpi,
+            "dpi_capped": dpi_capped,
             "crop": list(crop) if crop else None,
             **info,
         },
@@ -336,16 +389,33 @@ async def handle_render_pdf_page(args: dict[str, Any], ctx: ToolContext) -> Tool
     dpi = max(72, min(300, int(args.get("dpi", 150))))
     crop = validate_crop_box(args.get("crop"))
 
-    data, resolved = await fetch_file_bytes(ctx, path)
-    return await asyncio.to_thread(_render_pdf_page_sync, data, resolved, page_num, dpi, crop)
+    async with staged_task_file(ctx, path) as (local_path, resolved, _):
+        try:
+            return await run_in_worker(
+                "aegis.tools.pdf_vision:_render_pdf_page_sync",
+                local_path,
+                resolved,
+                page_num,
+                dpi,
+                crop,
+                timeout_sec=_PDF_WORKER_TIMEOUT_SEC,
+            )
+        except WorkerExecutionError as exc:
+            return json_result(
+                {"path": resolved, "status": "incomplete", "error": str(exc), "kind": exc.kind},
+                is_error=True,
+                metadata={"path": resolved, "incomplete": True, "kind": exc.kind},
+            )
 
 
 def _draw_grid_overlay(
-    im: Image.Image,
+    im: Any,
     rows: int,
     cols: int,
-) -> tuple[bytes, list[dict[str, Any]]]:
-    """Draw labeled tile grid lines on a copy of ``im`` and return PNG bytes + tile specs."""
+) -> tuple[Any, list[dict[str, Any]]]:
+    """Draw labeled tile grid lines on a copy of ``im`` and return PIL Image + tile specs."""
+    from PIL import ImageDraw
+
     overlay = im.convert("RGB").copy()
     w, h = overlay.size
     draw = ImageDraw.Draw(overlay)
@@ -386,39 +456,104 @@ def _draw_grid_overlay(
                     "crop": crop_box,
                 }
             )
-            # Label top-left corner of each tile cell
             lx = int(round(x0_base * w)) + 6
             ly = int(round(y0_base * h)) + 6
             tag = f"#{idx} {tile_id}"
             draw.rectangle([lx - 2, ly - 2, lx + len(tag) * 7 + 6, ly + 15], fill=(220, 30, 30))
             draw.text((lx + 2, ly), tag, fill=(255, 255, 255))
 
-    buf = io.BytesIO()
-    overlay.save(buf, format="PNG", optimize=True)
-    return buf.getvalue(), tiles
+    return overlay, tiles
 
 
-def _extract_drawing_text_sync(
-    data: bytes,
+def _attach_grid_images(
+    im: Any,
     resolved: str,
-    page_num: int,
-    crop: tuple[float, float, float, float] | None,
-    compiled_sym: re.Pattern[str] | None,
-    symbol_regex: Any,
+    page_tag: str,
     grid_rows: int,
     grid_cols: int,
     tile_index: Any,
+    attach_tiles: bool,
+    payload: dict[str, Any],
+    images_out: list[ImageBlock],
+) -> ToolResult | None:
+    """Attach overview-first or specific tile image directly from in-memory PIL Image (0 PNG roundtrips)."""
+    overlay_im, tiles = _draw_grid_overlay(im, grid_rows, grid_cols)
+    payload["grid"] = {"rows": grid_rows, "cols": grid_cols, "total_tiles": len(tiles)}
+    payload["tiles"] = tiles
+    base = posixpath.basename(resolved)
+    prefix = f"{base} {page_tag}".strip()
+
+    if tile_index is not None:
+        t_idx = int(tile_index)
+        if t_idx < 1 or t_idx > len(tiles):
+            return ToolResult(
+                text=f"error: tile_index {t_idx} out of range (1..{len(tiles)})",
+                is_error=True,
+            )
+        t = tiles[t_idx - 1]
+        blk, info = encode_pil_image_for_vlm(
+            im,
+            label=f"{prefix} tile #{t_idx} ({t['tile_id']})",
+            crop=tuple(t["crop"]),
+        )
+        images_out.append(blk)
+        payload["attached_tile"] = {**t, **info}
+        return None
+
+    ov_blk, _ = encode_pil_image_for_vlm(
+        overlay_im,
+        label=f"{prefix} {grid_rows}x{grid_cols} grid overview",
+        max_dim=1600,
+    )
+    images_out.append(ov_blk)
+    if attach_tiles and len(tiles) <= _MAX_AUTO_TILES:
+        for t in tiles:
+            blk, _ = encode_pil_image_for_vlm(
+                im,
+                label=f"{prefix} tile #{t['tile_index']} ({t['tile_id']})",
+                crop=tuple(t["crop"]),
+                max_dim=1536,
+            )
+            images_out.append(blk)
+        payload["note"] = "Attached annotated grid overview + all tiles."
+    else:
+        payload["note"] = (
+            f"Attached annotated {grid_rows}x{grid_cols} grid overview (overview-first Pareto mode). "
+            f"Call extract_drawing_text with tile_index=1..{len(tiles)} to zoom specific tiles "
+            "or attach_tiles=true for all tiles (when <=4)."
+        )
+    return None
+
+
+def _extract_drawing_text_sync(
+    local_path: str,
+    resolved: str,
+    page_num: int,
+    crop: tuple[float, float, float, float] | None,
+    symbol_regex: str | None,
+    grid_rows: int,
+    grid_cols: int,
+    tile_index: Any,
+    attach_tiles: bool,
+    compact_spans: bool,
     max_items: int,
 ) -> ToolResult:
-    mime = detect_image_mime(data)
+    from PIL import Image
+
+    with open(local_path, "rb") as fh:
+        head = fh.read(32)
+    mime = detect_image_mime(head)
     images_out: list[ImageBlock] = []
     payload: dict[str, Any] = {"path": resolved}
 
+    # If caller requests a specific tile_index without explicit grid dims, default to 2x2
+    if tile_index is not None and (grid_rows == 0 or grid_cols == 0):
+        grid_rows, grid_cols = 2, 2
+
     if mime is not None:
-        # Raster drawing (PNG/JPEG/WEBP): build indexed grid tiles for reliable visual takeoffs
         if grid_rows == 0 or grid_cols == 0:
             grid_rows, grid_cols = 2, 2
-        with Image.open(io.BytesIO(data)) as im_raw:
+        with Image.open(local_path) as im_raw:
             im = im_raw.copy()
         if crop is not None:
             w, h = im.size
@@ -430,65 +565,39 @@ def _extract_drawing_text_sync(
                     int(round(crop[3] * h)),
                 )
             )
-        overlay_png, tiles = _draw_grid_overlay(im, grid_rows, grid_cols)
         payload.update(
             {
                 "source_type": "raster_image",
                 "image_size": [im.width, im.height],
-                "grid": {"rows": grid_rows, "cols": grid_cols, "total_tiles": len(tiles)},
-                "tiles": tiles,
             }
         )
-        raw_base_buf = io.BytesIO()
-        im.convert("RGB").save(raw_base_buf, format="PNG")
-        raw_base_bytes = raw_base_buf.getvalue()
-
-        if tile_index is not None:
-            t_idx = int(tile_index)
-            if t_idx < 1 or t_idx > len(tiles):
-                return ToolResult(
-                    text=f"error: tile_index {t_idx} out of range (1..{len(tiles)})",
-                    is_error=True,
-                )
-            t = tiles[t_idx - 1]
-            blk, info = encode_image_for_vlm(
-                raw_base_bytes,
-                label=f"{posixpath.basename(resolved)} tile #{t_idx} ({t['tile_id']})",
-                crop=tuple(t["crop"]),
-            )
-            images_out.append(blk)
-            payload["attached_tile"] = {**t, **info}
-        else:
-            ov_blk, _ = encode_image_for_vlm(
-                overlay_png,
-                label=f"{posixpath.basename(resolved)} {grid_rows}x{grid_cols} grid overview",
-                max_dim=1600,
-            )
-            images_out.append(ov_blk)
-            if len(tiles) <= _MAX_AUTO_TILES:
-                for t in tiles:
-                    blk, _ = encode_image_for_vlm(
-                        raw_base_bytes,
-                        label=f"{posixpath.basename(resolved)} tile #{t['tile_index']} ({t['tile_id']})",
-                        crop=tuple(t["crop"]),
-                        max_dim=1536,
-                    )
-                    images_out.append(blk)
-                payload["note"] = "Attached annotated grid overview + all tiles."
-            else:
-                payload["note"] = (
-                    f"Attached annotated {grid_rows}x{grid_cols} grid overview. "
-                    f"Call extract_drawing_text again with tile_index=1..{len(tiles)} to inspect individual tiles."
-                )
-
+        err = _attach_grid_images(
+            im,
+            resolved,
+            "",
+            grid_rows,
+            grid_cols,
+            tile_index,
+            attach_tiles,
+            payload,
+            images_out,
+        )
+        if err is not None:
+            return err
         return json_result(
             payload,
             images=images_out,
-            metadata={"path": resolved, "kind": "raster_grid", "tiles": len(tiles)},
+            metadata={"path": resolved, "kind": "raster_grid", "tiles": len(payload["tiles"])},
         )
 
-    # PDF vector text extraction (+ optional grid tiling)
-    doc = pymupdf.open(stream=data, filetype="pdf")
+    import pymupdf
+
+    _silence_mupdf(pymupdf)
+    compiled_sym: re.Pattern[str] | None = (
+        re.compile(symbol_regex, re.IGNORECASE) if symbol_regex else None
+    )
+
+    doc = pymupdf.open(local_path)
     try:
         if page_num < 1 or page_num > doc.page_count:
             return ToolResult(
@@ -501,7 +610,9 @@ def _extract_drawing_text_sync(
         pw = max(1e-6, float(rect.width))
         ph = max(1e-6, float(rect.height))
 
-        text_dict = pg.get_text("dict")
+        # Strip TEXT_PRESERVE_IMAGES so embedded 50 MB rasters are NEVER copied into text_dict!
+        text_flags = pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES
+        text_dict = pg.get_text("dict", flags=text_flags)
         raw_spans: list[dict[str, Any]] = []
         dedup_seen: list[tuple[str, float, float]] = []
 
@@ -513,8 +624,6 @@ def _extract_drawing_text_sync(
                     txt = str(span.get("text") or "").strip()
                     if not txt:
                         continue
-                    # Transform span bbox into display coordinates via pg.rotation_matrix
-                    # so /Rotate 90/180/270 drawing sheets normalize and crop-filter accurately.
                     srect = pymupdf.Rect(span["bbox"]) * rot_mat
                     bx0, by0, bx1, by1 = (
                         float(srect.x0),
@@ -533,7 +642,6 @@ def _extract_drawing_text_sync(
                         if not (crop[0] <= cx <= crop[2] and crop[1] <= cy <= crop[3]):
                             continue
 
-                    # Deduplicate CAD/PDF doubled strokes at virtually identical coordinates
                     is_dup = False
                     for prev_txt, px, py in dedup_seen[-40:]:
                         if prev_txt == txt and math.hypot(bx0 - px, by0 - py) < 1.5:
@@ -553,19 +661,16 @@ def _extract_drawing_text_sync(
                         }
                     )
 
-        # Sort top-to-bottom then left-to-right for deterministic reading
         raw_spans.sort(key=lambda s: (round(s["y"], 2), s["x"]))
 
+        # Use finditer().group(0) so regexes with capturing groups like "[XY]-(\d+)" preserve
+        # full symbol names ("X-101", "Y-101") instead of merging them into group 1 ("101")!
         symbol_counts: Counter[str] = Counter()
         symbol_hits: list[dict[str, Any]] = []
         if compiled_sym is not None:
             for sp in raw_spans:
-                matches = compiled_sym.findall(sp["text"])
-                if not matches:
-                    continue
-                for m in matches:
-                    tok = m if isinstance(m, str) else "".join(m)
-                    tok = tok.strip()
+                for m in compiled_sym.finditer(sp["text"]):
+                    tok = m.group(0).strip()
                     if not tok:
                         continue
                     symbol_counts[tok] += 1
@@ -589,16 +694,23 @@ def _extract_drawing_text_sync(
                 "is_raster_only": is_raster_only,
             }
         )
-        # Place symbol takeoff counts BEFORE text_spans so 30k text clipping never drops counts!
         if compiled_sym is not None:
             payload["symbol_regex"] = str(symbol_regex)
             payload["total_symbol_matches"] = sum(symbol_counts.values())
             payload["symbol_counts"] = dict(symbol_counts.most_common())
             payload["symbol_locations"] = symbol_hits
-        payload["text_spans"] = raw_spans[:max_items]
+
+        if compact_spans:
+            # Pipe-delimited compact spans ("x|y|pt|text") cut token footprint 2.0-2.7x!
+            payload["spans_format"] = "x|y|font_pt|text"
+            payload["text_spans"] = [
+                f"{sp['x']:.4f}|{sp['y']:.4f}|{sp['font_size']:.1f}|{sp['text']}"
+                for sp in raw_spans[:max_items]
+            ]
+        else:
+            payload["text_spans"] = raw_spans[:max_items]
         payload["spans_truncated"] = len(raw_spans) > max_items
 
-        # Optional grid tiling of the PDF page when requested (or useful on dense drawings)
         if grid_rows > 0 and grid_cols > 0:
             clip_rect = None
             if crop is not None:
@@ -609,47 +721,22 @@ def _extract_drawing_text_sync(
                     rect.y0 + crop[3] * ph,
                 )
             t_rect = clip_rect if clip_rect is not None else rect
-            grid_dpi = _capped_dpi(180, float(t_rect.width), float(t_rect.height))
-            pix = pg.get_pixmap(dpi=grid_dpi, clip=clip_rect, alpha=False)
-            im = Image.open(io.BytesIO(pix.tobytes("png")))
-            overlay_png, tiles = _draw_grid_overlay(im, grid_rows, grid_cols)
-            payload["grid"] = {"rows": grid_rows, "cols": grid_cols, "total_tiles": len(tiles)}
-            payload["tiles"] = tiles
-            raw_buf = io.BytesIO()
-            im.convert("RGB").save(raw_buf, format="PNG")
-            raw_bytes = raw_buf.getvalue()
-
-            if tile_index is not None:
-                t_idx = int(tile_index)
-                if t_idx < 1 or t_idx > len(tiles):
-                    return ToolResult(
-                        text=f"error: tile_index {t_idx} out of range (1..{len(tiles)})",
-                        is_error=True,
-                    )
-                t = tiles[t_idx - 1]
-                blk, info = encode_image_for_vlm(
-                    raw_bytes,
-                    label=f"{posixpath.basename(resolved)} p.{page_num} tile #{t_idx} ({t['tile_id']})",
-                    crop=tuple(t["crop"]),
-                )
-                images_out.append(blk)
-                payload["attached_tile"] = {**t, **info}
-            else:
-                ov_blk, _ = encode_image_for_vlm(
-                    overlay_png,
-                    label=f"{posixpath.basename(resolved)} p.{page_num} {grid_rows}x{grid_cols} grid",
-                    max_dim=1600,
-                )
-                images_out.append(ov_blk)
-                if len(tiles) <= _MAX_AUTO_TILES:
-                    for t in tiles:
-                        blk, _ = encode_image_for_vlm(
-                            raw_bytes,
-                            label=f"{posixpath.basename(resolved)} p.{page_num} tile #{t['tile_index']} ({t['tile_id']})",
-                            crop=tuple(t["crop"]),
-                            max_dim=1536,
-                        )
-                        images_out.append(blk)
+            scale, _, _ = _compute_render_scale(180, float(t_rect.width), float(t_rect.height))
+            pix = pg.get_pixmap(matrix=pymupdf.Matrix(scale, scale), clip=clip_rect, alpha=False)
+            im = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+            err = _attach_grid_images(
+                im,
+                resolved,
+                f"p.{page_num}",
+                grid_rows,
+                grid_cols,
+                tile_index,
+                attach_tiles,
+                payload,
+                images_out,
+            )
+            if err is not None:
+                return err
     finally:
         doc.close()
 
@@ -675,29 +762,41 @@ async def handle_extract_drawing_text(args: dict[str, Any], ctx: ToolContext) ->
     grid_rows = max(0, min(_MAX_GRID_DIM, int(args.get("grid_rows", 0))))
     grid_cols = max(0, min(_MAX_GRID_DIM, int(args.get("grid_cols", 0))))
     tile_index = args.get("tile_index")
+    attach_tiles = strict_bool(args.get("attach_tiles", False), "attach_tiles", default=False)
+    compact_spans = strict_bool(args.get("compact", True), "compact", default=True)
     max_items = max(10, min(1500, int(args.get("max_items", 300))))
 
-    compiled_sym: re.Pattern[str] | None = None
+    sym_str: str | None = None
     if symbol_regex:
+        sym_str = str(symbol_regex)
         try:
-            compiled_sym = re.compile(str(symbol_regex), re.IGNORECASE)
+            re.compile(sym_str, re.IGNORECASE)
         except re.error as exc:
             return ToolResult(text=f"error: invalid symbol_regex: {exc}", is_error=True)
 
-    data, resolved = await fetch_file_bytes(ctx, path)
-    return await asyncio.to_thread(
-        _extract_drawing_text_sync,
-        data,
-        resolved,
-        page_num,
-        crop,
-        compiled_sym,
-        symbol_regex,
-        grid_rows,
-        grid_cols,
-        tile_index,
-        max_items,
-    )
+    async with staged_task_file(ctx, path) as (local_path, resolved, _):
+        try:
+            return await run_in_worker(
+                "aegis.tools.pdf_vision:_extract_drawing_text_sync",
+                local_path,
+                resolved,
+                page_num,
+                crop,
+                sym_str,
+                grid_rows,
+                grid_cols,
+                tile_index,
+                attach_tiles,
+                compact_spans,
+                max_items,
+                timeout_sec=_PDF_WORKER_TIMEOUT_SEC,
+            )
+        except WorkerExecutionError as exc:
+            return json_result(
+                {"path": resolved, "status": "incomplete", "error": str(exc), "kind": exc.kind},
+                is_error=True,
+                metadata={"path": resolved, "incomplete": True, "kind": exc.kind},
+            )
 
 
 TOOL_SCHEMAS: list[dict[str, Any]] = [
@@ -707,7 +806,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "name": "inspect_pdf",
             "description": (
                 "Inspect a PDF document deterministically: returns page count, page sizes, "
-                "table of contents, per-page text, embedded image/drawing/annotation counts, "
+                "table of contents, per-page text, embedded image/vector/annotation flags, "
                 "optional full-document regex search, and optional structured table extraction."
             ),
             "parameters": {
@@ -780,8 +879,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "description": (
                 "Extract vector text spans with normalized (x, y) coordinates from a PDF engineering "
                 "drawing with optional regex symbol takeoff counting, OR split a dense PDF/PNG "
-                "drawing into an indexed overlapping grid (grid_rows x grid_cols) for accurate "
-                "visual device takeoffs."
+                "drawing into an indexed overlapping grid (overview-first; request tile_index=1..N "
+                "to zoom specific tiles or attach_tiles=true for <=4 tiles)."
             ),
             "parameters": {
                 "type": "object",
@@ -801,25 +900,35 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     },
                     "symbol_regex": {
                         "type": "string",
-                        "description": "Optional regex to count & locate matching symbol/device tags in vector text.",
+                        "description": "Optional regex pattern for deterministic vector symbol takeoff counting.",
                     },
                     "grid_rows": {
                         "type": "integer",
-                        "description": "Optional grid rows (1..6) for indexed overlapping tile splitting.",
+                        "description": "Number of grid rows (1..6) to tile a dense drawing (default 2 for raster).",
                         "default": 0,
                     },
                     "grid_cols": {
                         "type": "integer",
-                        "description": "Optional grid columns (1..6) for indexed overlapping tile splitting.",
+                        "description": "Number of grid columns (1..6) to tile a dense drawing (default 2 for raster).",
                         "default": 0,
                     },
                     "tile_index": {
                         "type": "integer",
-                        "description": "Optional 1-indexed tile number to render at high resolution.",
+                        "description": "Optional 1-indexed tile number to return zoomed at high resolution.",
+                    },
+                    "attach_tiles": {
+                        "type": "boolean",
+                        "description": "When true and total tiles <= 4, attach all tile crops alongside the overview (default false).",
+                        "default": False,
+                    },
+                    "compact": {
+                        "type": "boolean",
+                        "description": "Return compact pipe-delimited text_spans ('x|y|pt|text') to save tokens (default true).",
+                        "default": True,
                     },
                     "max_items": {
                         "type": "integer",
-                        "description": "Max text spans or symbol locations to return (default 300).",
+                        "description": "Max text spans / symbol hits to return (default 300).",
                         "default": 300,
                     },
                 },

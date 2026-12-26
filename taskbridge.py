@@ -101,12 +101,18 @@ class Session:
         if isinstance(budget, (int, float)) and budget > 0
         else None
     )
+    self.session_uuid: str = secrets.token_hex(8)
     self.final_message = ""
     self.cancelled = asyncio.Event()
+    self._closing = False
+    self._terminal_sent = False
+    self._cancel_received_at: float | None = None
     self._ids = itertools.count(1)
     self._waiting: dict[str, asyncio.Future[dict[str, Any]]] = {}
     self._lock = asyncio.Lock()
     self._inflight = asyncio.Semaphore(8)
+    self.request_timeout_margin_sec: float = 60.0
+    self.default_request_timeout_sec: float = 180.0
 
   def time_left(self) -> float | None:
     """Returns remaining seconds before the task deadline, or `None`."""
@@ -118,7 +124,40 @@ class Session:
     Args:
       message: Protocol message dictionary to send.
     """
+    mtype = message.get("type")
+    if mtype in ("done", "error"):
+      await self.send_terminal(message)
+      return
+    if self._terminal_sent or self._closing:
+      return
     await self._send(_frame(message))
+
+  async def send_terminal(
+      self, message: dict[str, Any], *, timeout: float = 5.0
+  ) -> bool:
+    """Emits a terminal `done`/`error` frame exactly once with bounded lock wait."""
+    if self._terminal_sent:
+      return False
+    self._terminal_sent = True
+    self._closing = True
+    frame = _frame(message)
+    deadline = time.monotonic() + max(0.5, timeout)
+    acquired = False
+    try:
+      lock_wait = min(1.5, max(0.2, deadline - time.monotonic()))
+      try:
+        await asyncio.wait_for(self._lock.acquire(), timeout=lock_wait)
+        acquired = True
+      except asyncio.TimeoutError:
+        acquired = False
+      rem = max(0.5, deadline - time.monotonic())
+      await asyncio.wait_for(self.ws.send(frame), timeout=rem)
+      return True
+    except (ConnectionClosed, asyncio.TimeoutError):
+      return False
+    finally:
+      if acquired:
+        self._lock.release()
 
   async def _send(self, frame: str) -> None:
     """Sends a pre-serialized JSON frame over the WebSocket under a lock.
@@ -127,6 +166,8 @@ class Session:
       frame: Serialized JSON message string.
     """
     async with self._lock:
+      if self._terminal_sent:
+        return
       await self.ws.send(frame)
 
   async def _read(self) -> None:
@@ -160,6 +201,8 @@ class Session:
           if not future.done():
             future.set_result(msg)
         elif msg.get("type") == "cancel":
+          self._cancel_received_at = time.monotonic()
+          self._closing = True
           break
     except ConnectionClosed:
       pass
@@ -172,6 +215,9 @@ class Session:
           flush=True,
       )
     finally:
+      if self._cancel_received_at is None:
+        self._cancel_received_at = time.monotonic()
+      self._closing = True
       self.cancelled.set()
       for future in self._waiting.values():
         if not future.done():
@@ -194,7 +240,7 @@ class Session:
       Cancelled: If the task is cancelled or the WebSocket closes.
       TaskError: If the serialized message exceeds `MAX_FRAME`.
     """
-    if self.cancelled.is_set():
+    if self.cancelled.is_set() or self._closing:
       raise Cancelled()
     rid = str(next(self._ids))
     message = {
@@ -203,8 +249,13 @@ class Session:
         **{k: v for k, v in fields.items() if v is not None},
     }
     frame = _frame(message)  # a message over MAX_FRAME raises here
+    req_timeout = fields.get("timeout_sec")
+    if isinstance(req_timeout, (int, float)) and req_timeout > 0:
+      local_timeout = float(req_timeout) + max(0.05, self.request_timeout_margin_sec)
+    else:
+      local_timeout = max(0.05, self.default_request_timeout_sec)
     async with self._inflight:
-      if self.cancelled.is_set():
+      if self.cancelled.is_set() or self._closing:
         raise Cancelled()
       future = asyncio.get_running_loop().create_future()
       self._waiting[rid] = future
@@ -218,7 +269,12 @@ class Session:
             # asyncio logs it as never retrieved
             future.exception()
           raise Cancelled() from None
-        return await future
+        try:
+          return await asyncio.wait_for(future, timeout=local_timeout)
+        except asyncio.TimeoutError:
+          raise TaskError(
+              f"{kind}: evaluator did not respond within {local_timeout:.1f}s"
+          ) from None
       finally:
         self._waiting.pop(rid, None)
 
@@ -586,6 +642,46 @@ async def _session(ws: Any, handler: Any) -> None:
     done, _ = await asyncio.wait(
         {work, stop}, return_when=asyncio.FIRST_COMPLETED
     )
+    # Unconditional cancel precedence: if cancel arrived (even concurrently
+    # with an exception in `work`), ALWAYS emit `done` within the <=8s budget.
+    if session.cancelled.is_set():
+      cancel_at = (
+          session._cancel_received_at  # pylint: disable=protected-access
+          or time.monotonic()
+      )
+      cancel_deadline = cancel_at + 8.0
+      # Retrieve any already-raised exception so asyncio does not warn.
+      if work.done() and not work.cancelled():
+        with contextlib.suppress(BaseException):
+          work.exception()
+      else:
+        grace = min(1.5, max(0.0, cancel_deadline - time.monotonic() - 2.5))
+        if grace > 0:
+          await asyncio.wait({work}, timeout=grace)
+        if not work.done():
+          work.cancel()
+          cleanup = min(2.0, max(0.0, cancel_deadline - time.monotonic() - 1.5))
+          if cleanup > 0:
+            await asyncio.wait({work}, timeout=cleanup)
+      answer = (
+          work.result()
+          if work.done() and not work.cancelled() and work.exception() is None
+          else None
+      )
+      final = (
+          answer
+          if isinstance(answer, str) and answer
+          else session.final_message
+      )
+      await session.send_terminal(
+          {
+              "type": "done",
+              "final_message": _final(final or "(stopped: time is up)"),
+          },
+          timeout=max(1.0, cancel_deadline - time.monotonic()),
+      )
+      return
+
     exc = (
         work.exception()
         if work in done and not work.cancelled()
@@ -593,7 +689,7 @@ async def _session(ws: Any, handler: Any) -> None:
     )
     if exc is None:
       answer = work.result()
-      await session.send({
+      await session.send_terminal({
           "type": "done",
           "final_message": _final(
               answer
@@ -615,33 +711,19 @@ async def _session(ws: Any, handler: Any) -> None:
                 :2000
             ]
         )
-        await session.send(
+        await session.send_terminal(
             {"type": "done", "final_message": _final(session.final_message)}
         )
       else:
-        await session.send(
+        await session.send_terminal(
             {"type": "error", "message": f"{type(exc).__name__}: {exc}"[:2000]}
         )
     else:
-      # The evaluator closes the socket 10 s after cancel: give the handler 2 s
-      # to return its answer, then cancel it and wait up to 6 s more.
-      await asyncio.wait({work}, timeout=2)
-      if not work.done():
-        work.cancel()
-        await asyncio.wait({work}, timeout=6)
-      answer = (
-          work.result()
-          if work.done() and not work.cancelled() and work.exception() is None
-          else None
-      )
-      final = (
-          answer
-          if isinstance(answer, str) and answer
-          else session.final_message
-      )
-      await session.send({
+      await session.send_terminal({
           "type": "done",
-          "final_message": _final(final or "(stopped: time is up)"),
+          "final_message": _final(
+              session.final_message or "(stopped: time is up)"
+          ),
       })
   except ConnectionClosed:
     pass
@@ -987,6 +1069,17 @@ def mcp_target(server_url: str, tail: str, query: str) -> str:
 class MCPError(RuntimeError):
   """Raised when an MCP server returns an HTTP/JSON-RPC error or bad reply."""
 
+  def __init__(
+      self,
+      message: str,
+      *,
+      status_code: int | None = None,
+      is_http_error: bool = False,
+  ):
+    super().__init__(message)
+    self.status_code = status_code
+    self.is_http_error = is_http_error
+
 
 class MCPClient:
   """Streamable-HTTP MCP client calling a task's MCP server via `Session.http`.
@@ -1060,15 +1153,23 @@ class MCPClient:
     for key, value in reply["headers"].items():
       if key.lower() == "mcp-session-id":
         self.headers["Mcp-Session-Id"] = value
-    if notify:
-      return None
     body = reply["body"].decode("utf-8", "replace")
     if reply["status"] >= 400:
-      raise MCPError(f"{method}: HTTP {reply['status']}: {body[:300]!r}")
+      raise MCPError(
+          f"{method}: HTTP {reply['status']}: {body[:300]!r}",
+          status_code=int(reply["status"]),
+          is_http_error=True,
+      )
+    if notify:
+      return None
     for answer in self.messages(body):
       if answer.get("id") == message["id"]:
         if "error" in answer:
-          raise MCPError(f"{method}: {answer['error']}")
+          raise MCPError(
+              f"{method}: {answer['error']}",
+              status_code=None,
+              is_http_error=False,
+          )
         return (
             answer["result"] if isinstance(answer.get("result"), dict) else {}
         )

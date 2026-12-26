@@ -1289,8 +1289,8 @@ def test_v2_thinking_length_recovery_checkpoint_and_deliverable_guard() -> None:
     assert session.files.get("/app/output.txt") == b"COMPLETE_V1"
     assert "Delivered /app/output.txt" in final
     # Intake=medium, Solve turn 1=high (length exhaustion), Solve turn 2=medium (stepped down!),
-    # Solve turn 3=medium (deliverable guard), Solve turn 4=high (restored after successful tool call!)
-    assert seen_efforts == ["medium", "high", "medium", "medium", "high"]
+    # Solve turn 3=medium (deliverable guard), Solve turn 4=medium (v3.0 3-turn step-down hold!)
+    assert seen_efforts == ["medium", "high", "medium", "medium", "medium"]
 
   asyncio.run(_run())
 
@@ -2105,5 +2105,868 @@ def test_cancel_emits_done_within_10s_and_inflight_semaphore() -> None:
         done_frames[0]["final_message"]
         == "Partial verified deliverable checkpoint saved."
     )
+
+  asyncio.run(_run())
+
+
+# ---------------------------------------------------------------------------
+# 9. AEGIS-PLE v3.0 Stage-2 Red-Team Reliability & Pareto Closure Tests
+# ---------------------------------------------------------------------------
+
+
+def test_v30_cancel_precedence_lock_safety_request_timeout_and_mcp_notify() -> None:
+  async def _run() -> None:
+    class FakeWS:
+      def __init__(self) -> None:
+        self.incoming: asyncio.Queue[str | None] = asyncio.Queue()
+        self.sent: list[dict[str, Any]] = []
+
+      async def recv(self) -> str:
+        item = await self.incoming.get()
+        assert item is not None
+        return item
+
+      async def send(self, frame: str) -> None:
+        self.sent.append(json.loads(frame))
+
+      def __aiter__(self) -> "FakeWS":
+        return self
+
+      async def __anext__(self) -> str:
+        item = await self.incoming.get()
+        if item is None:
+          raise StopAsyncIteration
+        return item
+
+    # 1. Concurrent cancel + RuntimeError in handler MUST emit `done`, NEVER `error`!
+    ws = FakeWS()
+    await ws.incoming.put(
+        json.dumps({"type": "task", "instruction": "Run test", "workdir": "/app"})
+    )
+    cancel_seen = asyncio.Event()
+
+    async def crashing_on_cancel(session: taskbridge.Session) -> str:
+      session.final_message = "Saved v1 before cancel."
+      await session.cancelled.wait()
+      cancel_seen.set()
+      raise RuntimeError("concurrent handler failure during cancel")
+
+    t0 = asyncio.get_running_loop().time()
+    stask = asyncio.create_task(taskbridge._session(ws, crashing_on_cancel))
+    await asyncio.sleep(0.05)
+    await ws.incoming.put(json.dumps({"type": "cancel", "reason": "timeout"}))
+    await asyncio.wait_for(stask, timeout=4.0)
+    assert asyncio.get_running_loop().time() - t0 < 3.0
+    assert cancel_seen.is_set()
+    assert len([m for m in ws.sent if m.get("type") == "done"]) == 1
+    assert len([m for m in ws.sent if m.get("type") == "error"]) == 0
+
+    # 2. Stalled _lock holder must NOT prevent priority `done` emission
+    ws2 = FakeWS()
+    s2 = taskbridge.Session(ws2, {"type": "task", "instruction": "x"})
+    await s2._lock.acquire()  # simulate stuck non-terminal sender
+    try:
+      ok = await s2.send_terminal(
+          {"type": "done", "final_message": "priority ok"}, timeout=2.5
+      )
+      assert ok is True
+      # Exactly-once guard: second terminal call is a no-op
+      ok2 = await s2.send_terminal(
+          {"type": "done", "final_message": "dup"}, timeout=1.0
+      )
+      assert ok2 is False
+    finally:
+      s2._lock.release()
+    assert len([m for m in ws2.sent if m.get("type") == "done"]) == 1
+
+    # 3. Session.request() enforces bounded local timeout when evaluator drops frame
+    ws3 = FakeWS()
+    s3 = taskbridge.Session(ws3, {"type": "task", "instruction": "x"})
+    s3.default_request_timeout_sec = 0.12
+    raised = False
+    try:
+      await s3.read_result("/app/missing.txt")
+    except taskbridge.TaskError as exc:
+      raised = "did not respond within" in str(exc)
+    assert raised is True
+
+    # 4. MCPClient.rpc(notify=True) checks HTTP status >= 400 (does not swallow 401!)
+    sess_mcp = FakeSession(
+        mcp_servers=[{"name": "apps", "url": "http://127.0.0.1:8000/mcp/"}]
+    )
+
+    async def notify_401(url, method, headers, body, timeout_sec):
+      return {
+          "status": 401,
+          "headers": {"Content-Type": "text/plain"},
+          "body": b"Unauthorized",
+          "truncated": False,
+      }
+
+    sess_mcp.http_handler = notify_401
+    cli = taskbridge.MCPClient(sess_mcp, "http://127.0.0.1:8000/mcp/")
+    got_401 = False
+    try:
+      await cli.rpc("notifications/initialized", notify=True)
+    except taskbridge.MCPError as exc:
+      got_401 = exc.is_http_error and exc.status_code == 401
+    assert got_401 is True
+
+  asyncio.run(_run())
+
+
+def test_v30_llm_quota429_retry_after_sse_parallel_calls_and_args() -> None:
+  from aegis.llm_client import (
+      HTTPStatusError,
+      LLMError,
+      MAX_RETRY_TOTAL_SEC,
+      StreamCut,
+      _parse_retry_after,
+      classify_stream_error,
+      coerce_strict_tool_args,
+      merge_extra,
+  )
+
+  # 1. Quota 429 in-stream error MUST classify as retryable StreamCut, NOT StreamBadRequest!
+  err = classify_stream_error({
+      "code": 429,
+      "message": "Quota exceeded for quota metric 'Input tokens per minute' (limit exceeded)",
+  })
+  assert isinstance(err, StreamCut)
+  assert MAX_RETRY_TOTAL_SEC >= 1000.0
+  assert _parse_retry_after("12") == 12.0
+
+  # 1b. Non-retryable billing/credit exhaustion fails fast (NEVER retries 19 min!)
+  err_bill = classify_stream_error({
+      "code": 429,
+      "type": "rate_limit_error",
+      "message": "You have no credits remaining on this account.",
+  })
+  assert type(err_bill) is LLMError  # NOT StreamCut, NOT StreamBadRequest!
+
+  async def _run_billing_fast_fail() -> None:
+    hits = {"n": 0}
+
+    def bill_handler(_req: httpx.Request) -> httpx.Response:
+      hits["n"] += 1
+      return httpx.Response(429, text="You have no credits remaining")
+
+    cfg_b = HarnessConfig.from_env({"MODEL_NAME": "gemini-4-neon", "MODEL_BASE_URL": "http://mock/v1"})
+    llm_b = LLMClient(cfg_b, transport=httpx.MockTransport(bill_handler), retry_waits=(0.01, 0.01))
+    try:
+      try:
+        await llm_b.complete(messages=[{"role": "user", "content": "hi"}], tools=None, session=FakeSession())
+        raise AssertionError("expected billing HTTPStatusError")
+      except HTTPStatusError as exc:
+        assert exc.status_code == 429
+      assert hits["n"] == 1  # failed fast without retrying!
+    finally:
+      await llm_b.aclose()
+
+  asyncio.run(_run_billing_fast_fail())
+
+  # 2. merge_extra NEVER overwrites non-empty thought_signature with ""
+  merged = merge_extra(
+      {"google": {"thought_signature": "sig_valid_999"}},
+      {"google": {"thought_signature": ""}},
+  )
+  assert merged["google"]["thought_signature"] == "sig_valid_999"
+
+  # 3. Parallel calls: out-of-order [1, 0] sorted to [0, 1] & reused index=0 protected!
+  r = Reply()
+  r.add_call_delta({
+      "index": 1,
+      "id": "call_second",
+      "function": {"name": "read_file", "arguments": '{"path":"b.txt"}'},
+  })
+  r.add_call_delta({
+      "index": 0,
+      "id": "call_first",
+      "function": {"name": "read_file", "arguments": '{"path":"a.txt"}'},
+  })
+  # Reused index=0 with a NEW call_id + nameless continuation chunk
+  r.add_call_delta({
+      "index": 0,
+      "id": "call_reused",
+      "function": {"name": "bash", "arguments": '{"command":'},
+  })
+  r.add_call_delta({
+      "index": 0,
+      "function": {"arguments": '"echo ok"}'},
+  })
+  r.finalize_calls(1)
+  ordered_ids = [c["id"] for c in r.calls.values()]
+  assert ordered_ids == ["call_first", "call_reused", "call_second"]
+  assert json.loads(list(r.calls.values())[0]["arguments"]) == {"path": "a.txt"}
+  assert json.loads(list(r.calls.values())[1]["arguments"]) == {"command": "echo ok"}
+  assert json.loads(list(r.calls.values())[2]["arguments"]) == {"path": "b.txt"}
+
+  # 4. parse_tool_arguments rejects 1e400 (Infinity) and handles dict args
+  bad_inf = {"arguments": '{"x": 1e400}'}
+  assert isinstance(parse_tool_arguments(bad_inf), str)
+  assert bad_inf["arguments"] == "{}"
+  dict_call: dict[str, Any] = {"arguments": {"k": 1}}
+  assert parse_tool_arguments(dict_call) == {"k": 1}
+  # Strict boolean coercion: "false" -> False, NEVER True!
+  schema = {"type": "object", "properties": {"append": {"type": "boolean"}}}
+  assert coerce_strict_tool_args({"append": "false"}, schema) == {"append": False}
+  assert coerce_strict_tool_args({"append": "true"}, schema) == {"append": True}
+  assert isinstance(coerce_strict_tool_args({"append": "maybe"}, schema), str)
+
+  # 5. _strip_nested_keys MUST NOT strip thinkingBudget from tool schemas
+  neon = resolve_model_spec("gemini-4-neon")
+  tool_with_param = [{
+      "type": "function",
+      "function": {
+          "name": "cfg_tool",
+          "parameters": {
+              "type": "object",
+              "properties": {"thinkingBudget": {"type": "integer"}},
+              "required": ["thinkingBudget"],
+          },
+      },
+  }]
+  payload = build_openai_payload(
+      messages=[{"role": "user", "content": "hi"}],
+      tools=tool_with_param,
+      spec=neon,
+      model_name="gemini-4-neon",
+      max_output_tokens=65_536,
+      extra_params={"thinkingBudget": 1000, "extra_body": {"google": {"thinkingBudget": 500}}},
+  )
+  assert "thinkingBudget" not in payload
+  assert "thinkingBudget" not in payload.get("extra_body", {}).get("google", {})
+  assert "thinkingBudget" in payload["tools"][0]["function"]["parameters"]["properties"]
+
+  # 6. _use_responses restricted strictly to spec.family == "openai"
+  cfg_gem = HarnessConfig.from_env({"MODEL_NAME": "gemini-4-neon", "MODEL_BASE_URL": "http://mock/v1"})
+  llm_gem = LLMClient(cfg_gem)
+  assert llm_gem._use_responses("model only supported in /v1/responses") is False
+  assert llm_gem.use_responses is False
+  # _clamp_effort clamps xhigh -> high even when literal "xhigh" omitted
+  llm_gem._last_sent_effort = "xhigh"
+  assert llm_gem._clamp_effort("invalid value for reasoning_effort") is True
+  assert llm_gem._effort_cap == "high"
+
+  # 7. Multiline SSE data: concatenation & Retry-After header honoring
+  async def _run_sse() -> None:
+    calls = {"n": 0}
+
+    def handler(_req: httpx.Request) -> httpx.Response:
+      calls["n"] += 1
+      if calls["n"] == 1:
+        return httpx.Response(
+            429,
+            headers={"Retry-After": "0.05"},
+            text="Rate limit hit",
+        )
+      # Multiline JSON split across two SSE data: lines
+      sse = (
+          'data: {"choices":[{"delta":{"content":"hello multiline"},\n'
+          'data: "finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5}}\n\n'
+          "data: [DONE]\n\n"
+      )
+      return httpx.Response(
+          200,
+          headers={"content-type": "text/event-stream"},
+          content=sse.encode(),
+      )
+
+    llm = LLMClient(
+        cfg_gem,
+        transport=httpx.MockTransport(handler),
+        retry_waits=(0.01, 0.01),
+    )
+    try:
+      rep = await llm.complete(
+          messages=[{"role": "user", "content": "hi"}],
+          tools=None,
+          session=FakeSession(),
+      )
+      assert rep.text == "hello multiline"
+      assert calls["n"] == 2
+    finally:
+      await llm.aclose()
+
+  asyncio.run(_run_sse())
+
+  # 8. TokenTelemetry by_phase breakdown & phase cost
+  tel = TokenTelemetry(neon)
+  tel.record("intake", input_tokens=100_000, output_tokens=5_000, cache_read_tokens=50_000)
+  tel.record("solve", input_tokens=1_000_000, output_tokens=20_000, cache_read_tokens=900_000)
+  assert tel.estimated_cost_usd("intake") > 0
+  assert tel.estimated_cost_usd("solve") > 0
+  s = tel.summary()
+  assert "by_phase={" in s and "intake:" in s and "solve:" in s
+
+
+def test_v30_world_mcp_prefixed_discovery_allowlist_safe_replay_and_find() -> None:
+  from aegis.mcp_client import _format_mcp_result, is_tool_read_only
+
+  # 1. Strict read-only allowlist blocks mutating verbs & unknown verbs & readOnlyHint=False
+  for blocked in (
+      {"name": "reply_email"},
+      {"name": "append_row"},
+      {"name": "complete_task"},
+      {"name": "cancel_event"},
+      {"name": "mark_as_read"},
+      {"name": "open_issue"},
+      {"name": "open_ticket"},
+      {"name": "do_something_unknown"},
+      {"name": "mail_list_emails", "annotations": {"readOnlyHint": False}},
+  ):
+    assert is_tool_read_only(blocked) is False, f"should block {blocked}"
+  for allowed in (
+      {"name": "mail_list_emails"},
+      {"name": "openproject_get_work_package"},
+      {"name": "custom_op", "annotations": {"readOnlyHint": True}},
+  ):
+    assert is_tool_read_only(allowed) is True, f"should allow {allowed}"
+
+  # 2. _format_mcp_result preserves structuredContent alongside non-empty text
+  txt, _, _ = _format_mcp_result({
+      "content": [{"type": "text", "text": "ok"}],
+      "structuredContent": {"ticket_id": 77, "status": "approved"},
+  })
+  assert "ok" in txt and "ticket_id" in txt and "77" in txt
+
+  # 3. End-to-end: boot retry on connection refused, service-prefixed round-robin
+  # discovery, NO mutation replay on app 404 or real session expiry, balanced mcp_find!
+  async def _run() -> None:
+    state = {"boot_fails": 2, "mut_calls": 0, "ro_calls": 0}
+
+    async def http_handler(url, method, headers, body, timeout_sec):
+      req = json.loads(body.decode())
+      m = req["method"]
+      rid = req.get("id")
+      if "8002" in url and m == "initialize" and state["boot_fails"] > 0:
+        state["boot_fails"] -= 1
+        raise taskbridge.TaskError("Connect call failed: connection refused")
+      if m == "initialize":
+        return {
+            "status": 200,
+            "headers": {"Content-Type": "application/json", "Mcp-Session-Id": "sid-1"},
+            "body": json.dumps({
+                "jsonrpc": "2.0",
+                "id": rid,
+                "result": {"protocolVersion": "2025-06-18", "capabilities": {}},
+            }).encode(),
+            "truncated": False,
+        }
+      if m == "notifications/initialized":
+        return {"status": 202, "headers": {}, "body": b"", "truncated": False}
+      if m == "tools/list":
+        if "8001" in url:
+          tools = [
+              {"name": "mail_list_emails", "description": "List inbox", "inputSchema": {"type": "object", "properties": {}}},
+              {"name": "mail_send_email", "description": "Send email", "inputSchema": {"type": "object", "required": ["to"], "properties": {"cc": {"type": "string"}, "to": {"type": "string"}}}},
+          ] + [
+              {"name": f"calendar_list_events_{i}", "description": f"List item {i}", "inputSchema": {"type": "object", "properties": {"filter": {"type": "string"}}}}
+              for i in range(12)
+          ]
+        else:
+          tools = [
+              {"name": "openproject_list_projects", "description": "List projects", "inputSchema": {"type": "object", "properties": {}}},
+              {"name": "openproject_get_work_package", "description": "Read work package", "inputSchema": {"type": "object", "required": ["id"], "properties": {"id": {"type": "integer"}}}},
+          ]
+        return {
+            "status": 200,
+            "headers": {"Content-Type": "application/json"},
+            "body": json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"tools": tools}}).encode(),
+            "truncated": False,
+        }
+      if m == "tools/call":
+        tname = req["params"]["name"]
+        if tname == "mail_send_email":
+          state["mut_calls"] += 1
+          # App-level JSON-RPC error mentioning "404" MUST NOT trigger replay!
+          return {
+              "status": 200,
+              "headers": {"Content-Type": "application/json"},
+              "body": json.dumps({
+                  "jsonrpc": "2.0",
+                  "id": rid,
+                  "error": {"code": -32000, "message": "Target mailbox 404 not found"},
+              }).encode(),
+              "truncated": False,
+          }
+        if tname == "openproject_get_work_package":
+          state["ro_calls"] += 1
+          if state["ro_calls"] == 1:
+            return {
+                "status": 400,
+                "headers": {"Content-Type": "text/plain"},
+                "body": b"No valid session ID provided",
+                "truncated": False,
+            }
+        return {
+            "status": 200,
+            "headers": {"Content-Type": "application/json"},
+            "body": json.dumps({
+                "jsonrpc": "2.0",
+                "id": rid,
+                "result": {"content": [{"type": "text", "text": f"OK:{tname}"}]},
+            }).encode(),
+            "truncated": False,
+        }
+      raise AssertionError(f"unexpected {m}")
+
+    sess = FakeSession(mcp_servers=[
+        {"name": "srv_a", "url": "http://127.0.0.1:8001/mcp/"},
+        {"name": "srv_b", "url": "http://127.0.0.1:8002/mcp/"},
+    ])
+    sess.http_handler = http_handler
+    mgr_default = MCPManager(sess)
+    assert sum(mgr_default._startup_retry_waits) == 30.0
+    mgr = MCPManager(
+        sess,
+        direct_max_tools=4,
+        direct_max_bytes=25_000,
+        startup_retry_waits=(0.01, 0.01, 0.01),
+    )
+    await mgr.connect_all()
+    assert state["boot_fails"] == 0
+    assert "srv_b__openproject_list_projects" in mgr.tools_map
+
+    # Service-prefixed discovery probes BOTH servers round-robin!
+    report = await mgr.run_world_discovery(enabled=True, is_trivial=False)
+    assert "OK:mail_list_emails" in report
+    assert "OK:openproject_list_projects" in report
+
+    # App-level 404 on mutation does NOT double-execute!
+    _, _, is_err = await mgr.call_by_name("srv_a__mail_send_email", {"to": "a@b.com"})
+    assert is_err is True and state["mut_calls"] == 1
+
+    # Confirmed session expiry on READ-ONLY tool replays cleanly once!
+    ro_txt, _, ro_err = await mgr.call_by_name("srv_b__openproject_get_work_package", {"id": 5})
+    assert ro_err is False and ro_txt == "OK:openproject_get_work_package"
+    assert state["ro_calls"] == 2
+
+    # mcp_find returns balanced multi-server matches + required-first schema!
+    found = mgr.find_tools("list")
+    assert "srv_a__mail_list_emails" in found
+    assert "srv_b__openproject_list_projects" in found
+    send_found = mgr.find_tools("mail_send_email")
+    assert send_found.index('"required":["to"]') < send_found.index('"properties":')
+
+  asyncio.run(_run())
+
+
+def test_v30_compaction_stage1_target_stage2_before_trim_and_image_hysteresis() -> None:
+  from aegis.llm_client import LLMError
+
+  async def _run() -> None:
+    # 1. Stage-1 stops at target (0.65 * threshold) in proactive force=False mode!
+    cm = ContextManager(compact_at_tokens=10_000, keep_recent_results=2)
+    msgs: list[dict[str, Any]] = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "task"},
+    ]
+    for i in range(8):
+      msgs.append({"role": "assistant", "content": f"a{i}"})
+      msgs.append({"role": "tool", "tool_call_id": f"c{i}", "content": f"SPEC_{i}:" + ("Z" * 6000)})
+    did, count = cm.stage1_trim(msgs, force=False, context_window=200_000)
+    assert did is True
+    # 8 * 1500 = 12,000 tok; target = 6,500 -> trimming 4 oldest saves ~5,600 tok and STOPS!
+    assert 1 <= count < 6
+    assert "SPEC_5:" in msgs[13]["content"] and "trimmed" not in msgs[13]["content"]
+
+    # 2. Stage-2 summarizes UNTOUCHED prefix before trimming (sees full spec!) +
+    # deterministic fallback works when summarizer fails!
+    seen_summary_payloads: list[str] = []
+
+    def summary_capture(req: httpx.Request) -> httpx.Response:
+      seen_summary_payloads.append(req.content.decode("utf-8", "replace"))
+      sse = 'data: {"choices":[{"delta":{"content":"Preserved CRITICAL_SPEC_VALUE_9876."},"finish_reason":"stop"}],"usage":{"prompt_tokens":500,"completion_tokens":20}}\n\n'
+      return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse.encode())
+
+    cm2 = ContextManager(compact_at_tokens=1_000, keep_recent_results=2)
+    msgs2: list[dict[str, Any]] = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "Design bridge"},
+    ]
+    for i in range(6):
+      msgs2.append({"role": "assistant", "content": "step " + ("A" * 6500)})
+      msgs2.append({
+          "role": "tool",
+          "tool_call_id": f"t{i}",
+          "content": ("X" * 1000) + f" CRITICAL_SPEC_VALUE_9876_{i} " + ("Y" * 1000),
+      })
+    cfg = HarnessConfig.from_env({"MODEL_NAME": "gemini-4-neon", "MODEL_BASE_URL": "http://mock/v1"})
+    llm = LLMClient(cfg, transport=httpx.MockTransport(summary_capture))
+    try:
+      ok = await cm2.compact(msgs2, llm, FakeSession(), force=False)
+      assert ok is True
+      assert seen_summary_payloads and "CRITICAL_SPEC_VALUE_9876_0" in seen_summary_payloads[0]
+      assert "CRITICAL_SPEC_VALUE_9876" in msgs2[1]["content"]
+    finally:
+      await llm.aclose()
+
+    # Deterministic fallback when summarizer raises LLMError
+    class _FailLLM:
+      context_window = 200_000
+      output_ceiling = 32_000
+      last_prompt_tokens = 9000
+
+      async def complete(self, **_kw: Any) -> Any:
+        raise LLMError("outage")
+
+    msgs_fb: list[dict[str, Any]] = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "Design dam"},
+    ] + [
+        {"role": "assistant" if i % 2 == 0 else "user", "content": f"m{i} " + ("Q" * 1200)}
+        for i in range(14)
+    ]
+    cm_fb = ContextManager(compact_at_tokens=1_000)
+    ok_fb = await cm_fb.compact(msgs_fb, _FailLLM(), FakeSession(), force=True)  # type: ignore[arg-type]
+    assert ok_fb is True and len(msgs_fb) < 12 and msgs_fb[1].get("_aegis_compacted") is True
+
+    # 3. Image hysteresis (12 -> 6 MiB) & unread multi-image message NEVER wiped to 0!
+    cm_img = ContextManager()
+    chunk = "B" * 3000  # 3 KB each; test with max=10000, low_water=5000
+    hyst_msgs: list[dict[str, Any]] = [{"role": "system", "content": "s"}]
+    for i in range(4):
+      hyst_msgs.append({"role": "assistant", "content": f"a{i}"})
+      hyst_msgs.append({
+          "role": "user",
+          "_aegis_visual": True,
+          "content": [
+              {"type": "text", "text": f"[Visual inspection: img {i}]"},
+              {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{chunk}"}},
+          ],
+      })
+    # 4 * 3000 = 12000 > 10000 -> prunes read images down to <= 5000 (keeps newest unread = 3000)
+    pruned = cm_img.enforce_image_byte_budget(hyst_msgs, max_b64_bytes=10_000, low_water_bytes=5_000)
+    assert pruned == 3
+    assert cm_img.total_image_b64_bytes(hyst_msgs) == 3000
+    # Adding 2 more 3000 B images stays under 10000 -> 0 cache-busting prunes!
+    hyst_msgs.append({"role": "assistant", "content": "next"})
+    hyst_msgs.append({
+        "role": "user",
+        "_aegis_visual": True,
+        "content": [
+            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{chunk}"}},
+            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{chunk}"}},
+        ],
+    })
+    assert cm_img.enforce_image_byte_budget(hyst_msgs, max_b64_bytes=10_000, low_water_bytes=5_000) == 0
+
+    # Oversized single unread multi-image message prunes oldest images, keeps >=1 newest!
+    unread_msgs: list[dict[str, Any]] = [
+        {"role": "assistant", "content": "inspect"},
+        {
+            "role": "user",
+            "_aegis_visual": True,
+            "content": [
+                {"type": "text", "text": "[Visual inspection: old]"},
+                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{'A' * 6000}"}},
+                {"type": "text", "text": "[Visual inspection: new]"},
+                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{'B' * 6000}"}},
+            ],
+        },
+    ]
+    cm_img.enforce_image_byte_budget(unread_msgs, max_b64_bytes=8_000, low_water_bytes=4_000)
+    assert cm_img.total_image_b64_bytes(unread_msgs) == 6000  # newest retained, NOT 0!
+
+    # 4. Calibrated token estimator adapts to real prompt_tokens
+    cm_cal = ContextManager()
+    raw = cm_cal.raw_estimate_tokens(msgs)
+    cm_cal.calibrate(msgs, actual_prompt_tokens=int(raw * 1.5))
+    assert cm_cal.estimate_tokens(msgs) > int(raw * 1.35)
+
+    # 5. _fit_summary_prefix drops trailing _aegis_visual alongside assistant+tool
+    vis_prefix: list[dict[str, Any]] = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "task"},
+        {"role": "assistant", "content": "a0 " + ("X" * 4000)},
+        {"role": "tool", "tool_call_id": "c0", "content": "t0"},
+        {"role": "user", "_aegis_visual": True, "content": "[img0]"},
+        {"role": "assistant", "content": "a1"},
+        {"role": "tool", "tool_call_id": "c1", "content": "t1"},
+        {"role": "assistant", "content": "a2"},
+    ]
+    fitted = cm_cal._fit_summary_prefix(vis_prefix, context_window=2_000, output_ceiling=500)
+    # Never leaves consecutive user turns (messages[1] followed by _aegis_visual)
+    for a_m, b_m in zip(fitted, fitted[1:]):
+      assert not (a_m.get("role") == "user" and b_m.get("role") == "user")
+
+  asyncio.run(_run())
+
+
+def test_v30_six_hour_verifier_trivial_guard_verdict_parser_and_closure_loop() -> None:
+  from aegis.llm_client import LLMError
+  from aegis.orchestrator import (
+      WRAPUP_MAX_SEC,
+      _compute_verifier_schedule,
+  )
+
+  # 1. 6-hour (21,600 s) scheduling bug FIXED: verifier_reserve >> min_verifier_needed + WRAPUP_MAX_SEC!
+  enabled, min_needed, reserve = _compute_verifier_schedule(
+      21_600.0, 180.0, enable_verifier=True, max_fix_rounds=1
+  )
+  assert enabled is True
+  assert reserve - WRAPUP_MAX_SEC > min_needed
+  assert min_needed == 480.0
+
+  # 2. Safe is_trivial_task & verdict parser fixes
+  assert is_trivial_task("Create hello.txt", 0, inventory_incomplete=True) is False
+  assert is_trivial_task("Create mcp.txt", 0, mcp_tool_count=20) is False
+  assert is_trivial_task("Read /app/instructions.md and execute.", 1) is False
+  assert _is_pass_verdict("PASS\ncritical row missing") is False
+  assert _is_pass_verdict("PASS\n[CRITICAL G-GATE] Missing file") is False
+  assert _is_pass_verdict("PASS\n\nAll deliverables and hard gates verified.") is True
+  assert _is_pass_verdict("PASS — all [CRITICAL G-GATE] checks verified, 0 defects, no failed gates") is True
+  assert _is_pass_verdict("VERDICT: PASS — 100% compliant. Zero critical G-gate failures.") is True
+
+  # 2b. Plain-text `handle_list_files` output + metadata parsing (no header/size pollution,
+  # symlink stripped, truncation & text_clipped propagate to inv_incomplete=True!)
+  from aegis.orchestrator import _extract_file_paths_from_inventory
+
+  plain_trunc = (
+      "Directory: /app (300 files, truncated — pass cursor=300 to continue)\n"
+      "       1,234 B  inputs/spec.pdf\n"
+      "          -1 B  inputs/broken_ref.csv [SYMLINK]\n"
+      "     102,400 B  drawings/E-101.dxf\n"
+      "... [truncated 1200 chars]"
+  )
+  parsed_paths, parsed_cnt, parsed_trunc = _extract_file_paths_from_inventory(
+      plain_trunc,
+      metadata={"root": "/app", "count": 300, "truncated": True, "text_clipped": True},
+  )
+  assert parsed_paths == {"inputs/spec.pdf", "inputs/broken_ref.csv", "drawings/E-101.dxf"}
+  assert parsed_cnt == 300
+  assert parsed_trunc is True
+  assert is_trivial_task("Create hello.txt", parsed_cnt, inventory_incomplete=parsed_trunc) is False
+
+  # Non-truncated plain-text `handle_list_files` output via real _inventory_workspace()
+  async def _run_inv_check() -> None:
+    sess_inv = FakeSession(instruction="Write hello.txt")
+
+    async def _list_exec(_cmd: str, timeout_sec: int = 30) -> dict[str, Any]:
+      payload = {
+          "root": "/app",
+          "count": 2,
+          "cursor": 0,
+          "next_cursor": 2,
+          "truncated": True,
+          "files": [
+              {"path": "inputs/spec.pdf", "size": 1234, "symlink": False},
+              {"path": "inputs/link.csv", "size": 42, "symlink": True},
+          ],
+      }
+      return {"exit_code": 0, "output": json.dumps(payload), "truncated": False, "timed_out": False}
+
+    sess_inv.exec = _list_exec  # type: ignore[method-assign]
+    cfg_inv = HarnessConfig.from_env({"MODEL_NAME": "gemini-4-neon", "MODEL_BASE_URL": "http://mock/v1"})
+    orch_inv = AegisOrchestrator(sess_inv, cfg_inv)
+    try:
+      _, inv_cnt, inv_paths, inv_inc = await orch_inv._inventory_workspace()
+      assert inv_paths == {"inputs/spec.pdf", "inputs/link.csv"}
+      assert inv_cnt == 2
+      assert inv_inc is True
+    finally:
+      await orch_inv.llm.aclose()
+
+  asyncio.run(_run_inv_check())
+
+  # 3. Non-Destructive Closure Loop prompts & v3.0 tool wiring
+  assert "Project-Catalogue" in VERIFIER_SYSTEM_PROMPT
+  assert "DCR <= 1.00" in WORKER_SYSTEM_PROMPT
+  assert "audit_constraint_register" in WORKER_SYSTEM_PROMPT
+  assert "audit_tables_reconcile" in WORKER_SYSTEM_PROMPT
+  assert "audit_constraint_register" in VERIFIER_SYSTEM_PROMPT
+  assert "audit_tables_reconcile" in VERIFIER_SYSTEM_PROMPT
+
+  # 4. Solve catches LLMError gracefully + 3-turn effort step-down persistence +
+  # $-weighted cost watchdog + pre-fix rollback on deleted deliverable!
+  async def _run() -> None:
+    cfg = HarnessConfig.from_env({
+        "MODEL_NAME": "gemini-4-neon",
+        "MODEL_BASE_URL": "http://mock/v1",
+        "AEGIS_ENABLE_VERIFIER": "0",
+        "AEGIS_SOLVE_SOFT_COST_USD": "0.50",
+        "AEGIS_SOLVE_HARD_COST_USD": "1.00",
+    })
+
+    # 4a. Graceful LLMError recovery in Solve
+    class _CrashSolveLLM:
+      api_style = "openai"
+      context_window = 1_048_576
+      output_ceiling = 65_536
+      max_output = 65_536
+      last_prompt_tokens = 0
+      telemetry = TokenTelemetry(cfg.spec)
+
+      async def complete(self, **kw: Any) -> Reply:
+        if kw.get("phase") == "intake":
+          r = Reply()
+          r.text = "Plan ready"
+          r.finish = "stop"
+          return r
+        raise LLMError("HTTP 503 persistent outage")
+
+      async def aclose(self) -> None:
+        pass
+
+    sess_err = FakeSession(
+        instruction="Design steel truss and write submission.zip." + ("x" * 400),
+    )
+    sess_err.files["/app/task.md"] = b"design"
+    sess_err.final_message = "Checkpoint v1 written to /app/output/submission.zip."
+    orch_err = AegisOrchestrator(sess_err, cfg, llm=_CrashSolveLLM())  # type: ignore[arg-type]
+    out = await orch_err.run()
+    assert "submission.zip" in out
+
+    # 4b. 3-turn effort step-down persistence & dollar-weighted cost watchdog
+    seen_efforts: list[str | None] = []
+
+    class _StepdownLLM:
+      api_style = "openai"
+      context_window = 1_048_576
+      output_ceiling = 65_536
+      max_output = 65_536
+      last_prompt_tokens = 1000
+
+      def __init__(self) -> None:
+        self.telemetry = TokenTelemetry(cfg.spec)
+        self.turn = 0
+
+      async def complete(self, **kw: Any) -> Reply:
+        phase = kw.get("phase")
+        if phase == "intake":
+          r = Reply()
+          r.text = "Plan"
+          r.finish = "stop"
+          return r
+        if phase == "solve-wrapup":
+          r = Reply()
+          r.text = "Wrapped up cleanly on cost budget."
+          r.finish = "stop"
+          return r
+        seen_efforts.append(kw.get("effort"))
+        self.turn += 1
+        r = Reply()
+        if self.turn == 1:
+          # Thinking-only length exhaustion -> step down high -> medium for 3 turns!
+          r.finish = "length"
+          return r
+        if self.turn <= 5:
+          r.add_call_delta({
+              "index": 0,
+              "id": f"c_{self.turn}",
+              "function": {"name": "list_files", "arguments": "{}"},
+          })
+          r.finalize_calls(self.turn)
+          r.finish = "tool_calls"
+          if self.turn == 5:
+            # Push telemetry over hard_cost_usd ($1.00): 100k output * $15/M = $1.50
+            self.telemetry.record("solve", input_tokens=10_000, output_tokens=100_000)
+          return r
+        r.text = "Done"
+        r.finish = "stop"
+        return r
+
+      async def aclose(self) -> None:
+        pass
+
+    sess_sd = FakeSession(
+        instruction="Design cooling plant and write submission.zip." + ("x" * 400),
+    )
+    sess_sd.files["/app/task.md"] = b"cooling"
+    orch_sd = AegisOrchestrator(sess_sd, cfg, llm=_StepdownLLM())  # type: ignore[arg-type]
+    out_sd = await orch_sd.run()
+    # Turn 1: high (exhausted) -> Turns 2,3,4 held at medium (3 turns!) -> Turn 5 restored to high!
+    assert seen_efforts[:5] == ["high", "medium", "medium", "medium", "high"]
+    assert "Wrapped up cleanly" in out_sd
+
+    # 4c. Truncated multi-call batch (finish == "length" + 1 malformed call) aborts ALL writes!
+    class _TruncatedBatchLLM:
+      api_style = "openai"
+      context_window = 1_048_576
+      output_ceiling = 65_536
+      max_output = 65_536
+      last_prompt_tokens = 100
+      telemetry = TokenTelemetry(cfg.spec)
+      calls = 0
+
+      async def complete(self, **kw: Any) -> Reply:
+        if kw.get("phase") == "intake":
+          r = Reply()
+          r.text = "Plan"
+          r.finish = "stop"
+          return r
+        self.calls += 1
+        r = Reply()
+        if self.calls == 1:
+          r.add_call_delta({
+              "index": 0,
+              "id": "c_ok",
+              "function": {"name": "write_file", "arguments": '{"path":"/app/out.txt","content":"PARTIAL"}'},
+          })
+          r.add_call_delta({
+              "index": 1,
+              "id": "c_bad",
+              "function": {"name": "write_file", "arguments": '{"path":"/app/out2.txt","content":"TRUNC'},
+          })
+          r.finalize_calls(1)
+          r.finish = "length"
+          return r
+        r.text = "Aborted safely."
+        r.finish = "stop"
+        return r
+
+      async def aclose(self) -> None:
+        pass
+
+    sess_tb = FakeSession(
+        instruction="Design beam and write /app/out.txt " + ("z" * 400),
+    )
+    orch_tb = AegisOrchestrator(sess_tb, cfg, llm=_TruncatedBatchLLM())  # type: ignore[arg-type]
+    await orch_tb.run()
+    # Neither write_file should have executed during the truncated batch!
+    assert "/app/out.txt" not in sess_tb.files
+
+    # 4d. Pre-fix rollback triggers when Fix R1 deletes/empties/corrupts a zip & cleans bak!
+    # Also verify fresh phase resets stale llm.last_prompt_tokens = 0!
+    sess_rb = FakeSession(instruction="x" * 500)
+    seen_prompt_tok_on_fresh: list[int] = []
+
+    class _FreshResetLLM(_TruncatedBatchLLM):
+      async def complete(self, **kw: Any) -> Reply:
+        seen_prompt_tok_on_fresh.append(self.last_prompt_tokens)
+        r = Reply()
+        r.text = "PASS"
+        r.finish = "stop"
+        return r
+
+    llm_fresh = _FreshResetLLM()
+    llm_fresh.last_prompt_tokens = 195_000
+    orch_fresh = AegisOrchestrator(sess_rb, cfg, llm=llm_fresh)  # type: ignore[arg-type]
+    await orch_fresh._run_loop(
+        messages=[{"role": "system", "content": "v"}, {"role": "user", "content": "audit"}],
+        tools=[],
+        phase="verify-r1",
+        effort="xhigh",
+        read_only=True,
+        stop_at_remaining=60.0,
+        max_turns=2,
+    )
+    assert seen_prompt_tok_on_fresh == [0]
+
+    seen_rb_cmds: list[str] = []
+
+    async def _rb_exec(cmd: str, timeout_sec: int = 120) -> dict[str, Any]:
+      seen_rb_cmds.append(cmd)
+      if "missing_or_empty" in cmd:
+        return {"exit_code": 0, "output": '{"rolled_back": true, "missing_or_empty": ["output/submission.zip"]}', "truncated": False, "timed_out": False}
+      return {"exit_code": 0, "output": '{"bak": "/tmp/.aegis_prefix_bak_r1", "files": {"output/submission.zip": 1234}}', "truncated": False, "timed_out": False}
+    sess_rb.exec = _rb_exec  # type: ignore[method-assign]
+    orch_rb = AegisOrchestrator(sess_rb, cfg, llm=_TruncatedBatchLLM())  # type: ignore[arg-type]
+    snap = await orch_rb._snapshot_deliverables(1, set())
+    assert snap["files"] == {"output/submission.zip": 1234}
+    assert await orch_rb._verify_or_rollback_fix(1, snap) is True
+    assert any("zipfile.is_zipfile" in c and "shutil.rmtree(bak" in c for c in seen_rb_cmds)
+    assert any("ROLLBACK triggered" in lg for lg in sess_rb.logs)
 
   asyncio.run(_run())

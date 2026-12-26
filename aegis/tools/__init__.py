@@ -6,6 +6,11 @@ all serve-side / task-container tools:
 - ``ImageBlock``, ``ToolResult``, ``ToolContext``
 - ``get_tool_definitions(enable_eng_tools=True, read_only=False)``
 - ``execute_tool(name, args, ctx)``
+
+All heavy native libraries (``ifcopenshell``, ``pymupdf``, ``pdfplumber``,
+``ezdxf``, ``openpyxl``, ``python-docx``, ``sympy``, ``pint``) are loaded lazily
+inside the killable ``aegis.tool_worker`` subprocess so serve startup is instant
+and serve-process RSS stays minimal.
 """
 
 from __future__ import annotations
@@ -86,8 +91,15 @@ class ToolContext:
     scratch_dir: str = "/tmp"  # serve-side writable scratch (1 GB cap in serve container)
 
 
-# Import tool modules after defining the shared types to avoid circular imports.
-from aegis.tools import cad_bim, office_audit, pdf_vision, workspace  # noqa: E402
+# Import lightweight tool modules (all heavy native libs are imported lazily inside worker funcs).
+from aegis.tools import (  # noqa: E402
+    cad_bim,
+    office_audit,
+    pdf_vision,
+    reconcile_audit,
+    register_audit,
+    workspace,
+)
 
 ToolHandler = Callable[[dict[str, Any], ToolContext], Awaitable[ToolResult]]
 
@@ -101,6 +113,8 @@ _ENG_TOOL_SCHEMAS: list[dict[str, Any]] = [
     *pdf_vision.TOOL_SCHEMAS,
     *cad_bim.TOOL_SCHEMAS,
     *office_audit.TOOL_SCHEMAS,
+    *register_audit.TOOL_SCHEMAS,
+    *reconcile_audit.TOOL_SCHEMAS,
 ]
 
 _DISPATCH: dict[str, ToolHandler] = {
@@ -108,10 +122,10 @@ _DISPATCH: dict[str, ToolHandler] = {
     **pdf_vision.TOOL_HANDLERS,
     **cad_bim.TOOL_HANDLERS,
     **office_audit.TOOL_HANDLERS,
+    **register_audit.TOOL_HANDLERS,
+    **reconcile_audit.TOOL_HANDLERS,
 }
 
-# Resolve taskbridge.Cancelled if taskbridge is importable so cancellation always
-# unwinds cleanly without being caught by generic Exception handling.
 try:
     import taskbridge as _taskbridge
 
@@ -126,7 +140,6 @@ except Exception:  # pragma: no cover - fallback when taskbridge is not on sys.p
 def _is_cancellation(exc: BaseException) -> bool:
     if isinstance(exc, _CANCELLED_TYPES):
         return True
-    # Also guard against a dynamically imported taskbridge.Cancelled subclass
     cls = type(exc)
     return cls.__name__ == "Cancelled" and cls.__module__.endswith("taskbridge")
 
@@ -220,7 +233,6 @@ async def execute_tool(
             )
         raise
 
-    # Enforce output text clipping budget if a tool returned more than ctx.max_text_chars.
     if ctx.max_text_chars > 0 and len(result.text) > ctx.max_text_chars:
         clipped, was_clipped = workspace.clip_text(result.text, ctx.max_text_chars)
         result.text = clipped

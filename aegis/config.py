@@ -287,6 +287,9 @@ def resolve_model_spec(model_name: str) -> ModelSpec:
         preserve_thinking_blocks=True,
         forbid_vertex_claude_params=True,
         no_mid_convo_effort_change=True,
+        input_price_per_m=4.00,
+        cached_input_price_per_m=0.20,
+        output_price_per_m=20.00,
     )
   if "gemini-4" in norm or "helium" in norm:
     return ModelSpec(
@@ -299,6 +302,9 @@ def resolve_model_spec(model_name: str) -> ModelSpec:
         default_effort="high",
         forbid_thinking_budget=True,
         preserve_thought_signature=True,
+        input_price_per_m=3.00,
+        cached_input_price_per_m=0.15,
+        output_price_per_m=15.00,
     )
   if "gemini" in norm:
     return ModelSpec(
@@ -310,6 +316,9 @@ def resolve_model_spec(model_name: str) -> ModelSpec:
         effort_levels=("low", "medium", "high"),
         default_effort="high",
         preserve_thought_signature=True,
+        input_price_per_m=2.00,
+        cached_input_price_per_m=0.20,
+        output_price_per_m=12.00,
     )
   if norm.startswith(("gpt-6", "gpt-5.6")):
     return ModelSpec(
@@ -404,6 +413,8 @@ class HarnessConfig:
   max_fix_turns: int = 40
   solve_soft_input_tokens: int = 20_000_000
   solve_hard_input_tokens: int = 28_000_000
+  solve_soft_cost_usd: float = 20.0
+  solve_hard_cost_usd: float = 35.0
   mcp_direct_max_tools: int = 64
   mcp_direct_max_bytes: int = 25_000
   reasoning_effort_override: str | None = None
@@ -459,6 +470,11 @@ class HarnessConfig:
     )
     compact_at = get_int("COMPACT_AT_TOKENS", spec.default_compact_at)
 
+    soft_cost = get_float("AEGIS_SOLVE_SOFT_COST_USD", 20.0)
+    hard_cost = get_float("AEGIS_SOLVE_HARD_COST_USD", 35.0)
+    if soft_cost > 0 and hard_cost > 0 and hard_cost < soft_cost:
+      hard_cost = soft_cost
+
     return cls(
         model_name=model_name,
         model_base_url=model_base_url,
@@ -483,6 +499,8 @@ class HarnessConfig:
         solve_hard_input_tokens=max(
             200_000, get_int("AEGIS_SOLVE_HARD_INPUT_TOKENS", 28_000_000)
         ),
+        solve_soft_cost_usd=soft_cost,
+        solve_hard_cost_usd=hard_cost,
         mcp_direct_max_tools=max(1, get_int("AEGIS_MCP_DIRECT_MAX_TOOLS", 64)),
         mcp_direct_max_bytes=max(
             1000, get_int("AEGIS_MCP_DIRECT_MAX_BYTES", 25_000)
@@ -603,15 +621,40 @@ class TokenTelemetry:
     self.total.output_tokens += out
     self.total.cache_read_tokens += cached
 
-  def estimated_cost_usd(self) -> float:
-    uncached = max(0, self.total.input_tokens - self.total.cache_read_tokens)
+  def _bucket_cost_usd(self, bucket: PhaseUsage) -> float:
+    uncached = max(0, bucket.input_tokens - bucket.cache_read_tokens)
     return (
         uncached * self.spec.input_price_per_m / 1_000_000.0
-        + self.total.cache_read_tokens
+        + bucket.cache_read_tokens
         * self.spec.cached_input_price_per_m
         / 1_000_000.0
-        + self.total.output_tokens * self.spec.output_price_per_m / 1_000_000.0
+        + bucket.output_tokens * self.spec.output_price_per_m / 1_000_000.0
     )
+
+  def estimated_cost_usd(self, phase: str | None = None) -> float:
+    if phase is not None:
+      bucket = self.by_phase.get(phase)
+      return self._bucket_cost_usd(bucket) if bucket is not None else 0.0
+    return self._bucket_cost_usd(self.total)
+
+  def phase_breakdown(self) -> dict[str, dict[str, Any]]:
+    """Returns per-phase calls, tokens, cache hit rate, and estimated USD."""
+    out: dict[str, dict[str, Any]] = {}
+    for pname, b in self.by_phase.items():
+      hit = (
+          100.0 * b.cache_read_tokens / b.input_tokens
+          if b.input_tokens > 0
+          else 0.0
+      )
+      out[pname] = {
+          "calls": b.calls,
+          "input_tokens": b.input_tokens,
+          "output_tokens": b.output_tokens,
+          "cache_read_tokens": b.cache_read_tokens,
+          "cache_hit_pct": round(hit, 1),
+          "est_cost_usd": round(self._bucket_cost_usd(b), 4),
+      }
+    return out
 
   def summary(self) -> str:
     hit_pct = (
@@ -619,9 +662,16 @@ class TokenTelemetry:
         if self.total.input_tokens > 0
         else 0.0
     )
-    return (
+    base = (
         f"telemetry[{self.spec.canonical_id}]: calls={self.total.calls}, "
         f"in={self.total.input_tokens:,} (cache={hit_pct:.1f}%), "
         f"out={self.total.output_tokens:,}, "
         f"est_cost=${self.estimated_cost_usd():.4f}"
     )
+    if self.by_phase:
+      parts = [
+          f"{pname}:{b.calls}c/{b.output_tokens:,}o/${self._bucket_cost_usd(b):.2f}"
+          for pname, b in self.by_phase.items()
+      ]
+      return f"{base}, by_phase={{{', '.join(parts)}}}"
+    return base

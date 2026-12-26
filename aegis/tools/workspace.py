@@ -1,12 +1,16 @@
 """Core task-container workspace tools and serve-side file/image helpers.
 
 Provides:
-- ``bash``: deadline-capped shell execution (up to 600s) with head/tail clipping
+- ``bash``: deadline-capped shell execution (up to 600s) with >100 KiB E2BIG
+  auto-spill and head/tail clipping
 - ``read_file``: line-numbered paged text OR automatic native VLM image block
-  (PNG/JPEG/GIF/WEBP) with auto-resize and optional normalized crop
-- ``write_file``: chunked <=8 MiB write with append support
-- ``edit_file``: exact string replacement with line context
-- ``list_files``: fast deterministic workspace inventory
+  (PNG/JPEG/GIF/WEBP) encoded inside the isolated tool worker with auto-resize
+  and optional normalized crop
+- ``write_file``: chunked <=8 MiB write with append support and atomic sibling
+  temp+rename for multi-chunk overwrites
+- ``edit_file``: O(N) incremental-line-scan exact string replacement with bounded
+  output growth (20 MiB cap), strict boolean validation, and line context
+- ``list_files``: byte-paginated (<=75 KiB JSON) deterministic workspace inventory
 """
 
 from __future__ import annotations
@@ -24,25 +28,34 @@ import shutil
 import tempfile
 import threading
 import time
+import uuid
+import weakref
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any, AsyncIterator
 
-from PIL import Image
-
+from aegis.tool_worker import run_in_worker
 from aegis.tools import ImageBlock, ToolContext, ToolResult
 
 # Chunk size for write_file (guaranteed <= 8 MiB per WebSocket write_file call)
 MAX_WRITE_CHUNK_BYTES = 8 * 1024 * 1024
-# Chunk size when falling back to exec-based chunked read for >10 MiB files.
-# PLE's exec truncates stdout at 100 KB; 64 KiB binary -> ~87.4 KB base64 (< 100 KB).
+# Preferred transfer slice size for >10 MiB files via task-side temp split + read_file
+_LARGE_READ_SLICE_BYTES = 9 * 1024 * 1024
+# Fallback exec base64 chunk size when task-side temp split is unavailable (64 KiB -> ~87 KiB b64 < 100 KiB cap)
 _CHUNKED_READ_SIZE = 64 * 1024
 # Hard cap for serve-side staging of large task files (serve /tmp is 1 GiB)
 DEFAULT_MAX_FETCH_BYTES = 100 * 1024 * 1024
-# Bounded serve-side LRU file cache inside ctx.scratch_dir/aegis_file_cache
+# Max resulting size of an edit_file operation (prevents replace_all 4 GiB OOM)
+MAX_EDIT_OUTPUT_BYTES = 20 * 1024 * 1024
+# Auto-spill threshold for bash commands (avoids Linux 128 KiB single-argv E2BIG)
+_BASH_SPILL_BYTES = 100_000
+# Bounded serve-side LRU file cache inside ctx.scratch_dir/aegis_file_cache/<session_uuid>
 FILE_CACHE_DIRNAME = "aegis_file_cache"
 FILE_CACHE_MIN_BYTES = 1 * 1024 * 1024  # cache files >= 1 MiB (validated via stat)
 FILE_CACHE_MAX_BYTES = 250 * 1024 * 1024  # <= 250 MiB total cache cap (1 GiB /tmp safe)
+SCRATCH_MAX_TOTAL_BYTES = 700 * 1024 * 1024  # hard pre-write /tmp ceiling
+# Byte budget for list_files JSON stdout (safely below PLE's 100 KiB exec cap)
+_LIST_FILES_MAX_JSON_BYTES = 75_000
 # VLM image limits: compact full-sheet budget (1600px, <=900 KiB) prevents multi-MB
 # payloads from slowing LLM calls, while cropped zooms retain high-res 2048px PNG detail.
 MAX_VLM_IMAGE_BYTES = 900 * 1024
@@ -56,6 +69,15 @@ _IMAGE_SIGNATURES: list[tuple[bytes, str]] = [
     (b"GIF87a", "image/gif"),
     (b"GIF89a", "image/gif"),
 ]
+
+
+def strict_bool(val: Any, field_name: str, default: bool = False) -> bool:
+    """Parse a strict JSON boolean (rejects ``"false" -> True`` coercion bugs)."""
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    raise ValueError(f"'{field_name}' must be a boolean (true/false), got {val!r}")
 
 
 def detect_image_mime(data: bytes) -> str | None:
@@ -107,8 +129,8 @@ def json_result(
     is_error: bool = False,
     metadata: dict[str, Any] | None = None,
 ) -> ToolResult:
-    """Serialize a structured engineering audit dictionary into a ToolResult."""
-    text = json.dumps(payload, indent=2, ensure_ascii=False, default=str)
+    """Serialize a structured engineering audit dictionary into a compact ToolResult."""
+    text = json.dumps(payload, separators=(",", ":"), ensure_ascii=False, default=str)
     return ToolResult(
         text=text,
         images=images or [],
@@ -147,6 +169,8 @@ def encode_image_for_vlm(
     for full sheets, while preserving high-res 2048px PNG when ``crop`` or
     ``preserve_crop_detail=True`` is specified. Always stays strictly <= 4 MiB decoded.
     """
+    from PIL import Image
+
     is_crop_mode = (crop is not None) or preserve_crop_detail
     eff_max_dim = max_dim if max_dim is not None else (MAX_VLM_CROP_DIM if is_crop_mode else MAX_VLM_IMAGE_DIM)
     eff_max_bytes = max_bytes if max_bytes is not None else (MAX_VLM_CROP_BYTES if is_crop_mode else MAX_VLM_IMAGE_BYTES)
@@ -171,8 +195,6 @@ def encode_image_for_vlm(
     cur_w, cur_h = im.size
     resized = False
     if max(cur_w, cur_h) > eff_max_dim:
-        # Convert 1-bit/paletted/exotic modes BEFORE LANCZOS downscaling so thin CAD lines
-        # on 1-bit scans anti-alias properly instead of vanishing.
         if im.mode == "1":
             im = im.convert("L")
         elif im.mode not in ("RGB", "RGBA", "L", "LA"):
@@ -183,7 +205,6 @@ def encode_image_for_vlm(
         cur_w, cur_h = im.size
         resized = True
 
-    # Fast path: no crop, no resize, already non-GIF supported format and within byte budget
     if (
         crop is None
         and not resized
@@ -193,14 +214,12 @@ def encode_image_for_vlm(
         out_bytes = img_bytes
         out_mime = orig_mime
     else:
-        # Try lossless PNG first (crisp for CAD/engineering drawings & text!)
         buf = io.BytesIO()
         save_im = im if im.mode in ("RGB", "RGBA", "L", "LA") else im.convert("RGB")
         save_im.save(buf, format="PNG", optimize=True)
         out_bytes = buf.getvalue()
         out_mime = "image/png"
 
-        # If PNG exceeds eff_max_bytes, flatten alpha onto white & convert to crisp JPEG q=88
         if len(out_bytes) > eff_max_bytes:
             if im.mode in ("RGBA", "LA"):
                 bg = Image.new("RGB", im.size, (255, 255, 255))
@@ -216,7 +235,6 @@ def encode_image_for_vlm(
                     out_mime = "image/jpeg"
                     break
             else:
-                # Progressive downscale fallback until strictly under eff_max_bytes
                 work_im = rgb_im
                 while len(out_bytes) > eff_max_bytes and max(work_im.size) > 512:
                     work_im = work_im.resize(
@@ -248,28 +266,202 @@ def encode_image_for_vlm(
     return block, info
 
 
+def encode_pil_image_for_vlm(
+    im_in: Any,
+    *,
+    label: str = "",
+    max_dim: int | None = None,
+    max_bytes: int | None = None,
+    crop: tuple[float, float, float, float] | None = None,
+    preserve_crop_detail: bool = False,
+) -> tuple[ImageBlock, dict[str, Any]]:
+    """Encode an already-open Pillow ``Image`` directly without redundant full-sheet PNG roundtrips."""
+    from PIL import Image
+
+    is_crop_mode = (crop is not None) or preserve_crop_detail
+    eff_max_dim = max_dim if max_dim is not None else (MAX_VLM_CROP_DIM if is_crop_mode else MAX_VLM_IMAGE_DIM)
+    eff_max_bytes = max_bytes if max_bytes is not None else (MAX_VLM_CROP_BYTES if is_crop_mode else MAX_VLM_IMAGE_BYTES)
+
+    orig_w, orig_h = im_in.size
+    if crop is not None:
+        x0, y0, x1, y1 = crop
+        box = (
+            max(0, int(round(x0 * orig_w))),
+            max(0, int(round(y0 * orig_h))),
+            min(orig_w, int(round(x1 * orig_w))),
+            min(orig_h, int(round(y1 * orig_h))),
+        )
+        if box[2] <= box[0] or box[3] <= box[1]:
+            raise ValueError(f"crop box {crop} resulted in empty region on {orig_w}x{orig_h} image")
+        im = im_in.crop(box)
+    else:
+        im = im_in
+
+    cur_w, cur_h = im.size
+    resized = False
+    if max(cur_w, cur_h) > eff_max_dim:
+        if im.mode == "1":
+            im = im.convert("L")
+        elif im.mode not in ("RGB", "RGBA", "L", "LA"):
+            im = im.convert("RGBA" if "transparency" in im.info else "RGB")
+        scale = eff_max_dim / float(max(cur_w, cur_h))
+        new_size = (max(1, int(round(cur_w * scale))), max(1, int(round(cur_h * scale))))
+        im = im.resize(new_size, Image.Resampling.LANCZOS)
+        cur_w, cur_h = im.size
+        resized = True
+
+    buf = io.BytesIO()
+    save_im = im if im.mode in ("RGB", "RGBA", "L", "LA") else im.convert("RGB")
+    save_im.save(buf, format="PNG", optimize=True)
+    out_bytes = buf.getvalue()
+    out_mime = "image/png"
+
+    if len(out_bytes) > eff_max_bytes:
+        if im.mode in ("RGBA", "LA"):
+            bg = Image.new("RGB", im.size, (255, 255, 255))
+            bg.paste(im, mask=im.split()[-1])
+            rgb_im = bg
+        else:
+            rgb_im = im.convert("RGB")
+        for quality in (88, 80, 72):
+            jbuf = io.BytesIO()
+            rgb_im.save(jbuf, format="JPEG", quality=quality, optimize=True)
+            if len(jbuf.getvalue()) <= eff_max_bytes:
+                out_bytes = jbuf.getvalue()
+                out_mime = "image/jpeg"
+                break
+        else:
+            work_im = rgb_im
+            while len(out_bytes) > eff_max_bytes and max(work_im.size) > 512:
+                work_im = work_im.resize(
+                    (max(1, int(work_im.width * 0.75)), max(1, int(work_im.height * 0.75))),
+                    Image.Resampling.LANCZOS,
+                )
+                cur_w, cur_h = work_im.size
+                resized = True
+                jbuf = io.BytesIO()
+                work_im.save(jbuf, format="JPEG", quality=78, optimize=True)
+                out_bytes = jbuf.getvalue()
+                out_mime = "image/jpeg"
+
+    block = ImageBlock(
+        data_b64=base64.b64encode(out_bytes).decode("ascii"),
+        mime_type=out_mime,
+        label=label,
+    )
+    info = {
+        "orig_width": orig_w,
+        "orig_height": orig_h,
+        "width": cur_w,
+        "height": cur_h,
+        "mime_type": out_mime,
+        "bytes": len(out_bytes),
+        "resized": resized,
+        "cropped": crop is not None,
+    }
+    return block, info
+
+
+def _encode_image_file_for_vlm_sync(
+    local_path: str,
+    label: str,
+    crop: tuple[float, float, float, float] | None,
+) -> tuple[ImageBlock, dict[str, Any]]:
+    raw = Path(local_path).read_bytes()
+    return encode_image_for_vlm(raw, label=label, crop=crop)
+
+
 # ---------------------------------------------------------------------------
-# Bounded per-session LRU serve-side file cache (ctx.scratch_dir/aegis_file_cache)
+# Bounded per-session UUID LRU serve-side file cache
 # ---------------------------------------------------------------------------
 
 _CACHE_LOCK = threading.Lock()
-# Maps norm_cache_dir -> OrderedDict[cache_key, dict(path, size, mtime_ns, session_id, resolved)]
-# where cache_key = (session_id, resolved_task_path)
-_FILE_CACHE_INDEX: dict[str, OrderedDict[tuple[int, str], dict[str, Any]]] = {}
-# Active local cache file paths currently yielded by staged_task_file (protected from eviction)
+_SESSION_UUIDS: weakref.WeakKeyDictionary[Any, str] = weakref.WeakKeyDictionary()
+_SESSION_UUID_FALLBACK: dict[int, str] = {}
+# Maps norm_cache_root -> OrderedDict[(session_uuid, resolved_task_path), entry]
+_FILE_CACHE_INDEX: dict[str, OrderedDict[tuple[str, str], dict[str, Any]]] = {}
+# Active local cache file paths currently leased by staged_task_file (protected from eviction)
 _ACTIVE_CACHE_PATHS: dict[str, int] = {}
 
 
-def _cache_dir_for(scratch_dir: str) -> str:
+def _session_uuid(session: Any) -> str:
+    """Return a collision-free UUID4 scoped to ``session`` (never reused after GC)."""
+    with _CACHE_LOCK:
+        try:
+            uid = _SESSION_UUIDS.get(session)
+            if uid is None:
+                uid = uuid.uuid4().hex[:16]
+                _SESSION_UUIDS[session] = uid
+            return uid
+        except TypeError:
+            sid = id(session)
+            uid = _SESSION_UUID_FALLBACK.get(sid)
+            if uid is None:
+                uid = uuid.uuid4().hex[:16]
+                _SESSION_UUID_FALLBACK[sid] = uid
+            return uid
+
+
+def _cache_root_for(scratch_dir: str) -> str:
     return os.path.normpath(os.path.join(scratch_dir or "/tmp", FILE_CACHE_DIRNAME))
 
 
-def _cache_filename(session_id: int, resolved: str, mtime_ns: int, size_bytes: int, suffix: str) -> str:
+def _session_cache_dir(scratch_dir: str, session_uid: str) -> str:
+    return os.path.join(_cache_root_for(scratch_dir), session_uid)
+
+
+def _cache_filename(session_uid: str, resolved: str, mtime_ns: int, size_bytes: int, suffix: str) -> str:
     digest = hashlib.sha256(
-        f"{session_id}:{resolved}:{mtime_ns}:{size_bytes}".encode("utf-8")
+        f"{session_uid}:{resolved}:{mtime_ns}:{size_bytes}".encode("utf-8")
     ).hexdigest()[:24]
     clean_suf = suffix if (suffix and len(suffix) <= 12 and "/" not in suffix) else ".bin"
     return f"cache_{digest}{clean_suf}"
+
+
+def _scratch_usage_bytes(scratch_dir: str) -> int:
+    total = 0
+    if not os.path.isdir(scratch_dir):
+        return 0
+    for dp, _, fns in os.walk(scratch_dir):
+        for fn in fns:
+            with contextlib.suppress(OSError):
+                total += os.path.getsize(os.path.join(dp, fn))
+    return total
+
+
+def _evict_cache_locked(croot: str, target_free_bytes: int, protect_key: tuple[str, str] | None = None) -> None:
+    """Evict oldest inactive cache entries until cache size + scratch headroom fit limits."""
+    bucket = _FILE_CACHE_INDEX.get(croot)
+    if not bucket:
+        return
+    total_bytes = sum(e["size"] for e in bucket.values())
+    limit = max(0, FILE_CACHE_MAX_BYTES - max(0, target_free_bytes))
+    for ev_key in list(bucket.keys()):
+        if total_bytes <= limit:
+            break
+        if protect_key is not None and ev_key == protect_key:
+            continue
+        ev_entry = bucket[ev_key]
+        ev_path = ev_entry["path"]
+        if _ACTIVE_CACHE_PATHS.get(ev_path, 0) > 0:
+            continue
+        bucket.pop(ev_key, None)
+        total_bytes -= ev_entry["size"]
+        with contextlib.suppress(OSError):
+            os.unlink(ev_path)
+
+
+def _pin_cache_path_locked(local_path: str) -> None:
+    _ACTIVE_CACHE_PATHS[local_path] = _ACTIVE_CACHE_PATHS.get(local_path, 0) + 1
+
+
+def _unpin_cache_path(local_path: str) -> None:
+    with _CACHE_LOCK:
+        rem = _ACTIVE_CACHE_PATHS.get(local_path, 1) - 1
+        if rem <= 0:
+            _ACTIVE_CACHE_PATHS.pop(local_path, None)
+        else:
+            _ACTIVE_CACHE_PATHS[local_path] = rem
 
 
 async def _stat_task_file(ctx: ToolContext, resolved: str) -> tuple[int, int] | None:
@@ -296,37 +488,34 @@ async def _stat_task_file(ctx: ToolContext, resolved: str) -> tuple[int, int] | 
         size_bytes = int(parts[1])
     except ValueError:
         return None
-    # Normalize Unix seconds (from `stat -c %Y`) to nanoseconds so precision stays consistent
     mtime_ns = mtime_raw * 1_000_000_000 if mtime_raw < 10**12 else mtime_raw
     return (mtime_ns, size_bytes)
 
 
-def _cache_lookup(
-    scratch_dir: str,
-    session_id: int,
-    resolved: str,
-) -> dict[str, Any] | None:
-    cdir = _cache_dir_for(scratch_dir)
+def _cache_lookup(scratch_dir: str, session_uid: str, resolved: str) -> dict[str, Any] | None:
+    croot = _cache_root_for(scratch_dir)
     with _CACHE_LOCK:
-        bucket = _FILE_CACHE_INDEX.get(cdir)
+        bucket = _FILE_CACHE_INDEX.get(croot)
         if not bucket:
             return None
-        entry = bucket.get((session_id, resolved))
+        entry = bucket.get((session_uid, resolved))
         return dict(entry) if entry is not None else None
 
 
-def _cache_touch_and_verify(
+def _cache_touch_verify_and_pin(
     scratch_dir: str,
-    session_id: int,
+    session_uid: str,
     resolved: str,
     mtime_ns: int,
     size_bytes: int,
+    *,
+    pin: bool = False,
 ) -> str | None:
-    """If cached entry matches ``(mtime_ns, size_bytes)`` and exists on disk, touch LRU and return path."""
-    cdir = _cache_dir_for(scratch_dir)
-    key = (session_id, resolved)
+    """Verify ``(mtime_ns, size_bytes)`` under ``_CACHE_LOCK`` and atomically pin lease if ``pin=True``."""
+    croot = _cache_root_for(scratch_dir)
+    key = (session_uid, resolved)
     with _CACHE_LOCK:
-        bucket = _FILE_CACHE_INDEX.get(cdir)
+        bucket = _FILE_CACHE_INDEX.get(croot)
         if not bucket or key not in bucket:
             return None
         entry = bucket[key]
@@ -335,10 +524,11 @@ def _cache_touch_and_verify(
             try:
                 if os.path.isfile(local_path) and os.path.getsize(local_path) == size_bytes:
                     bucket.move_to_end(key)
+                    if pin:
+                        _pin_cache_path_locked(local_path)
                     return local_path
             except OSError:
                 pass
-        # Stale or missing on disk: evict entry cleanly
         bucket.pop(key, None)
         if _ACTIVE_CACHE_PATHS.get(local_path, 0) == 0:
             with contextlib.suppress(OSError):
@@ -346,42 +536,39 @@ def _cache_touch_and_verify(
         return None
 
 
-def _cache_store_bytes(
+def _cache_commit_file(
     scratch_dir: str,
-    session_id: int,
+    session_uid: str,
     resolved: str,
     mtime_ns: int,
-    data: bytes,
+    size_bytes: int,
+    src_tmp_path: str,
     suffix: str = "",
+    *,
+    pin: bool = False,
 ) -> str | None:
-    """Atomically store ``data`` into the bounded LRU cache and evict oldest entries over cap."""
-    size_bytes = len(data)
+    """Atomically move ``src_tmp_path`` into session-UUID cache with pre-write headroom eviction."""
     if size_bytes < FILE_CACHE_MIN_BYTES or size_bytes > FILE_CACHE_MAX_BYTES:
         return None
-
-    cdir = _cache_dir_for(scratch_dir)
-    os.makedirs(cdir, exist_ok=True)
+    croot = _cache_root_for(scratch_dir)
+    sdir = _session_cache_dir(scratch_dir, session_uid)
+    os.makedirs(sdir, exist_ok=True)
     if not suffix:
         _, ext = posixpath.splitext(resolved)
         suffix = ext if ext and len(ext) <= 12 else ".bin"
     target_path = os.path.join(
-        cdir, _cache_filename(session_id, resolved, mtime_ns, size_bytes, suffix)
+        sdir, _cache_filename(session_uid, resolved, mtime_ns, size_bytes, suffix)
     )
 
-    # Atomic write via temporary file in the same cache directory
-    fd, tmp_path = tempfile.mkstemp(prefix=".tmp_cache_", suffix=suffix, dir=cdir)
-    try:
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(data)
-        os.replace(tmp_path, target_path)
-    except Exception:
-        with contextlib.suppress(OSError):
-            os.unlink(tmp_path)
-        return None
-
-    key = (session_id, resolved)
+    key = (session_uid, resolved)
     with _CACHE_LOCK:
-        bucket = _FILE_CACHE_INDEX.setdefault(cdir, OrderedDict())
+        # Evict BEFORE committing so peak disk usage respects FILE_CACHE_MAX_BYTES
+        _evict_cache_locked(croot, size_bytes, protect_key=key)
+        try:
+            os.replace(src_tmp_path, target_path)
+        except OSError:
+            return None
+        bucket = _FILE_CACHE_INDEX.setdefault(croot, OrderedDict())
         old = bucket.pop(key, None)
         if old is not None and old["path"] != target_path:
             if _ACTIVE_CACHE_PATHS.get(old["path"], 0) == 0:
@@ -391,59 +578,178 @@ def _cache_store_bytes(
             "path": target_path,
             "size": size_bytes,
             "mtime_ns": mtime_ns,
-            "session_id": session_id,
+            "session_uid": session_uid,
             "resolved": resolved,
             "ts": time.monotonic(),
         }
         bucket.move_to_end(key)
-
-        # Enforce total <= FILE_CACHE_MAX_BYTES cap by evicting oldest inactive entries first
-        total_bytes = sum(e["size"] for e in bucket.values())
-        if total_bytes > FILE_CACHE_MAX_BYTES:
-            for ev_key in list(bucket.keys()):
-                if total_bytes <= FILE_CACHE_MAX_BYTES:
-                    break
-                if ev_key == key:
-                    continue
-                ev_entry = bucket[ev_key]
-                ev_path = ev_entry["path"]
-                if _ACTIVE_CACHE_PATHS.get(ev_path, 0) > 0:
-                    continue
-                bucket.pop(ev_key, None)
-                total_bytes -= ev_entry["size"]
-                with contextlib.suppress(OSError):
-                    os.unlink(ev_path)
-
+        _evict_cache_locked(croot, 0, protect_key=key)
+        if pin:
+            _pin_cache_path_locked(target_path)
     return target_path
 
 
-def clear_file_cache(scratch_dir: str = "/tmp") -> int:
-    """Clear the serve-side file cache inside ``scratch_dir`` and return count of removed files."""
-    cdir = _cache_dir_for(scratch_dir)
+def _cache_store_bytes(
+    scratch_dir: str,
+    session_uid: str,
+    resolved: str,
+    mtime_ns: int,
+    data: bytes,
+    suffix: str = "",
+    *,
+    pin: bool = False,
+) -> str | None:
+    size_bytes = len(data)
+    if size_bytes < FILE_CACHE_MIN_BYTES or size_bytes > FILE_CACHE_MAX_BYTES:
+        return None
+    croot = _cache_root_for(scratch_dir)
+    sdir = _session_cache_dir(scratch_dir, session_uid)
+    os.makedirs(sdir, exist_ok=True)
+
+    # Pre-evict before writing tmp file so peak disk stays under cap
+    with _CACHE_LOCK:
+        _evict_cache_locked(croot, size_bytes)
+    if _scratch_usage_bytes(scratch_dir) + size_bytes > SCRATCH_MAX_TOTAL_BYTES:
+        return None
+
+    fd, tmp_path = tempfile.mkstemp(prefix=".tmp_cache_", suffix=suffix or ".bin", dir=sdir)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        committed = _cache_commit_file(
+            scratch_dir, session_uid, resolved, mtime_ns, size_bytes, tmp_path, suffix, pin=pin
+        )
+        if committed is None:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_path)
+        return committed
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_path)
+        return None
+
+
+def clear_file_cache(scratch_dir: str = "/tmp", session: Any | None = None) -> int:
+    """Clear serve-side file cache (for one ``session`` or all sessions) and return removed file count."""
+    croot = _cache_root_for(scratch_dir)
+    target_uid = _session_uuid(session) if session is not None else None
     removed = 0
     with _CACHE_LOCK:
-        bucket = _FILE_CACHE_INDEX.pop(cdir, None)
-        if bucket:
-            for entry in bucket.values():
-                p = entry["path"]
-                if _ACTIVE_CACHE_PATHS.get(p, 0) == 0:
-                    with contextlib.suppress(OSError):
-                        os.unlink(p)
-                        removed += 1
-        if os.path.isdir(cdir):
-            for fn in os.listdir(cdir):
-                full = os.path.join(cdir, fn)
-                if _ACTIVE_CACHE_PATHS.get(full, 0) > 0:
+        bucket = _FILE_CACHE_INDEX.get(croot)
+        if bucket is not None:
+            for k in list(bucket.keys()):
+                if target_uid is not None and k[0] != target_uid:
                     continue
+                entry = bucket[k]
+                p = entry["path"]
+                if _ACTIVE_CACHE_PATHS.get(p, 0) > 0:
+                    continue
+                bucket.pop(k, None)
                 with contextlib.suppress(OSError):
-                    if os.path.isdir(full):
-                        shutil.rmtree(full, ignore_errors=True)
-                    else:
+                    os.unlink(p)
+                    removed += 1
+            if not bucket:
+                _FILE_CACHE_INDEX.pop(croot, None)
+
+        scan_dir = _session_cache_dir(scratch_dir, target_uid) if target_uid else croot
+        if os.path.isdir(scan_dir):
+            for dp, dirnames, filenames in os.walk(scan_dir, topdown=False):
+                for fn in filenames:
+                    full = os.path.join(dp, fn)
+                    if _ACTIVE_CACHE_PATHS.get(full, 0) > 0:
+                        continue
+                    with contextlib.suppress(OSError):
                         os.unlink(full)
                         removed += 1
+                with contextlib.suppress(OSError):
+                    os.rmdir(dp)
+        if target_uid is not None and os.path.isdir(croot):
             with contextlib.suppress(OSError):
-                os.rmdir(cdir)
+                os.rmdir(croot)
     return removed
+
+
+async def _stream_large_file_to_disk(
+    ctx: ToolContext,
+    resolved: str,
+    total_size: int,
+    dest_path: str,
+) -> None:
+    """Pull a >10 MiB file directly to ``dest_path`` on serve disk without double-buffering RAM.
+
+    Strategy 1 (fast — ~11 WS frames for 100 MiB): split into <=9 MiB slices inside task
+    container ``/tmp/.aegis_xfer_<uuid>`` and read each slice via native ``session.read_file``.
+    Strategy 2 (fallback): stream 64 KiB base64 chunks via ``session.exec`` straight to disk.
+    """
+    qpath = shlex.quote(resolved)
+    # Fast <=9 MiB split+read_file path when file > 2 MiB (avoids 1,600 exec spawns on 100 MiB)
+    if total_size > 2 * 1024 * 1024:
+        xfer_dir = f"/tmp/.aegis_xfer_{uuid.uuid4().hex[:12]}"
+        qdir = shlex.quote(xfer_dir)
+        split_cmd = (
+            "python3 -c "
+            "'import os,sys; src,dst,sz=sys.argv[1],sys.argv[2],int(sys.argv[3]); "
+            "os.makedirs(dst,exist_ok=True); f=open(src,\"rb\"); i=0\n"
+            "while True:\n"
+            " b=f.read(sz)\n"
+            " if not b: break\n"
+            " open(os.path.join(dst,f\"p{i:04d}\"),\"wb\").write(b); i+=1\n"
+            "print(i)' "
+            f"{qpath} {qdir} {_LARGE_READ_SLICE_BYTES}"
+        )
+        try:
+            sres = await ctx.session.exec(split_cmd, timeout_sec=60)
+            if sres.get("exit_code", 1) == 0:
+                lines = [ln.strip() for ln in str(sres.get("output") or "").splitlines() if ln.strip()]
+                n_parts = int(lines[-1]) if lines else 0
+                if n_parts > 0:
+                    written = 0
+                    with open(dest_path, "wb") as out_fh:
+                        for i in range(n_parts):
+                            part_bytes = await ctx.session.read_file(f"{xfer_dir}/p{i:04d}")
+                            out_fh.write(part_bytes)
+                            written += len(part_bytes)
+                    if written == total_size:
+                        return
+        except Exception:
+            pass
+        finally:
+            with contextlib.suppress(Exception):
+                await ctx.session.exec(f"rm -rf {qdir}", timeout_sec=15)
+
+    # Fallback: bounded 64 KiB base64 exec chunks streamed directly to disk (O(1) RAM)
+    written = 0
+    with open(dest_path, "wb") as out_fh:
+        while written < total_size:
+            length = min(_CHUNKED_READ_SIZE, total_size - written)
+            cmd = (
+                "python3 -c "
+                "'import base64,sys; f=open(sys.argv[1],\"rb\"); "
+                "f.seek(int(sys.argv[2])); "
+                "sys.stdout.write(base64.b64encode(f.read(int(sys.argv[3]))).decode())' "
+                f"{qpath} {written} {length}"
+            )
+            res = await ctx.session.exec(cmd, timeout_sec=60)
+            if res.get("exit_code", 1) != 0:
+                raise OSError(
+                    f"chunked read failed on {resolved} at offset {written}: {res.get('output', '')}"
+                )
+            if res.get("truncated"):
+                raise OSError(
+                    f"chunked read output was truncated by exec on {resolved} at offset {written}"
+                )
+            decoded = base64.b64decode(str(res.get("output", "")).strip())
+            if len(decoded) != length:
+                raise OSError(
+                    f"chunked read length mismatch on {resolved} at offset {written}: "
+                    f"expected {length} bytes, got {len(decoded)}"
+                )
+            out_fh.write(decoded)
+            written += len(decoded)
+    if written != total_size:
+        raise OSError(
+            f"chunked read incomplete on {resolved}: expected {total_size} bytes, got {written}"
+        )
 
 
 async def _fetch_and_maybe_cache(
@@ -452,18 +758,19 @@ async def _fetch_and_maybe_cache(
     *,
     suffix: str = "",
     max_bytes: int = DEFAULT_MAX_FETCH_BYTES,
-) -> tuple[bytes | None, str | None, str, int]:
-    """Resolve a task file via bounded LRU cache or WebSocket/chunked transfer.
+    pin_cache: bool = False,
+) -> tuple[bytes | None, str | None, str, int, bool]:
+    """Resolve a task file via bounded session-UUID LRU cache or WS/streamed transfer.
 
-    Returns ``(raw_bytes_or_none, cached_local_path_or_none, resolved_posix_path, size_bytes)``.
-    When ``cached_local_path_or_none`` is non-None, the file resides in the serve-side
-    LRU cache and ``raw_bytes_or_none`` may be ``None`` (caller reads from disk if needed).
+    Returns ``(raw_bytes_or_none, local_path_or_none, resolved_posix_path, size_bytes, is_cached)``.
+    When ``is_cached=True`` and ``pin_cache=True``, caller MUST call ``_unpin_cache_path(local_path)``.
+    When ``is_cached=False`` and ``local_path is not None``, caller owns and must unlink ``local_path``.
     """
     resolved = resolve_path(path, ctx.workdir)
-    session_id = id(ctx.session)
+    session_uid = _session_uuid(ctx.session)
 
-    # 1. Fast path: if this path was previously cached in this session, validate (mtime_ns, size)
-    existing = _cache_lookup(ctx.scratch_dir, session_id, resolved)
+    # 1. Fast path: verify cached (mtime_ns, size) and atomically pin lease
+    existing = _cache_lookup(ctx.scratch_dir, session_uid, resolved)
     stat_info: tuple[int, int] | None = None
     if existing is not None:
         stat_info = await _stat_task_file(ctx, resolved)
@@ -473,11 +780,11 @@ async def _fetch_and_maybe_cache(
                 raise ValueError(
                     f"{resolved} is {size_bytes:,} bytes, exceeding tool limit {max_bytes:,} bytes"
                 )
-            hit_path = _cache_touch_and_verify(
-                ctx.scratch_dir, session_id, resolved, mtime_ns, size_bytes
+            hit_path = _cache_touch_verify_and_pin(
+                ctx.scratch_dir, session_uid, resolved, mtime_ns, size_bytes, pin=pin_cache
             )
             if hit_path is not None:
-                return None, hit_path, resolved, size_bytes
+                return None, hit_path, resolved, size_bytes, True
 
     # 2. Try single-frame WebSocket read_file (<= 10 MiB)
     try:
@@ -494,21 +801,20 @@ async def _fetch_and_maybe_cache(
                 cached_path = await asyncio.to_thread(
                     _cache_store_bytes,
                     ctx.scratch_dir,
-                    session_id,
+                    session_uid,
                     resolved,
                     stat_info[0],
                     data,
                     suffix,
+                    pin=pin_cache,
                 )
-        return data, cached_path, resolved, len(data)
+        return data, cached_path, resolved, len(data), cached_path is not None
     except Exception as exc:
-        # Only fall back to chunked exec read when read_file rejected due to the 10 MB frame limit
         msg = str(exc).lower()
         if "10 mb" not in msg and "truncated" not in msg and "over the" not in msg:
             raise
 
-    # 3. Chunked fallback via exec for large (>10 MiB) engineering files (PDF/DXF/IFC/ZIP)
-    qpath = shlex.quote(resolved)
+    # 3. Large (>10 MiB) streamed transfer directly to serve disk (O(1) RAM!)
     if stat_info is None:
         stat_info = await _stat_task_file(ctx, resolved)
     if stat_info is None:
@@ -519,55 +825,44 @@ async def _fetch_and_maybe_cache(
             f"{resolved} is {total_size:,} bytes, exceeding serve-side cap {max_bytes:,} bytes"
         )
 
-    # Re-check cache in case another concurrent call or prior session stat matched
-    hit_path = _cache_touch_and_verify(ctx.scratch_dir, session_id, resolved, mtime_ns, total_size)
-    if hit_path is not None:
-        return None, hit_path, resolved, total_size
-
-    chunks: list[bytes] = []
-    offset = 0
-    while offset < total_size:
-        length = min(_CHUNKED_READ_SIZE, total_size - offset)
-        cmd = (
-            "python3 -c "
-            "'import base64,sys; f=open(sys.argv[1],\"rb\"); "
-            "f.seek(int(sys.argv[2])); "
-            "sys.stdout.write(base64.b64encode(f.read(int(sys.argv[3]))).decode())' "
-            f"{qpath} {offset} {length}"
-        )
-        res = await ctx.session.exec(cmd, timeout_sec=60)
-        if res.get("exit_code", 1) != 0:
-            raise OSError(f"chunked read failed on {resolved} at offset {offset}: {res.get('output', '')}")
-        if res.get("truncated"):
-            raise OSError(
-                f"chunked read output was truncated by exec on {resolved} at offset {offset}"
-            )
-        b64_chunk = res.get("output", "").strip()
-        decoded = base64.b64decode(b64_chunk)
-        if len(decoded) != length:
-            raise OSError(
-                f"chunked read length mismatch on {resolved} at offset {offset}: "
-                f"expected {length} bytes, got {len(decoded)}"
-            )
-        chunks.append(decoded)
-        offset += len(decoded)
-
-    combined = b"".join(chunks)
-    if len(combined) != total_size:
-        raise OSError(
-            f"chunked read incomplete on {resolved}: expected {total_size} bytes, got {len(combined)}"
-        )
-
-    cached_path = await asyncio.to_thread(
-        _cache_store_bytes,
-        ctx.scratch_dir,
-        session_id,
-        resolved,
-        mtime_ns,
-        combined,
-        suffix,
+    hit_path = _cache_touch_verify_and_pin(
+        ctx.scratch_dir, session_uid, resolved, mtime_ns, total_size, pin=pin_cache
     )
-    return combined, cached_path, resolved, total_size
+    if hit_path is not None:
+        return None, hit_path, resolved, total_size, True
+
+    croot = _cache_root_for(ctx.scratch_dir)
+    with _CACHE_LOCK:
+        _evict_cache_locked(croot, total_size)
+    if _scratch_usage_bytes(ctx.scratch_dir) + total_size > SCRATCH_MAX_TOTAL_BYTES:
+        raise OSError(
+            f"serve scratch budget ({SCRATCH_MAX_TOTAL_BYTES // (1024 * 1024)} MiB) exceeded staging {resolved}"
+        )
+
+    sdir = _session_cache_dir(ctx.scratch_dir, session_uid)
+    os.makedirs(sdir, exist_ok=True)
+    clean_suf = suffix or posixpath.splitext(resolved)[1] or ".bin"
+    fd, tmp_dest = tempfile.mkstemp(prefix=".tmp_stream_", suffix=clean_suf, dir=sdir)
+    os.close(fd)
+    try:
+        await _stream_large_file_to_disk(ctx, resolved, total_size, tmp_dest)
+        cached_path = _cache_commit_file(
+            ctx.scratch_dir,
+            session_uid,
+            resolved,
+            mtime_ns,
+            total_size,
+            tmp_dest,
+            clean_suf,
+            pin=pin_cache,
+        )
+        if cached_path is not None:
+            return None, cached_path, resolved, total_size, True
+        return None, tmp_dest, resolved, total_size, False
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_dest)
+        raise
 
 
 async def fetch_file_bytes(
@@ -576,19 +871,25 @@ async def fetch_file_bytes(
     *,
     max_bytes: int = DEFAULT_MAX_FETCH_BYTES,
 ) -> tuple[bytes, str]:
-    """Pull a file from the task container over WebSocket, with >10 MB chunked fallback
-    and bounded serve-side LRU caching for files >= 1 MiB.
-
-    Returns ``(raw_bytes, resolved_posix_path)``.
+    """Pull a file from the task container over WebSocket, with streamed >10 MB fallback
+    and bounded serve-side session-UUID LRU caching for files >= 1 MiB.
     """
-    data, cached_path, resolved, _ = await _fetch_and_maybe_cache(
-        ctx, path, max_bytes=max_bytes
+    data, local_path, resolved, _, is_cached = await _fetch_and_maybe_cache(
+        ctx, path, max_bytes=max_bytes, pin_cache=True
     )
-    if data is not None:
-        return data, resolved
-    assert cached_path is not None
-    raw = await asyncio.to_thread(Path(cached_path).read_bytes)
-    return raw, resolved
+    try:
+        if data is not None:
+            return data, resolved
+        assert local_path is not None
+        raw = await asyncio.to_thread(Path(local_path).read_bytes)
+        return raw, resolved
+    finally:
+        if local_path is not None:
+            if is_cached:
+                _unpin_cache_path(local_path)
+            else:
+                with contextlib.suppress(OSError):
+                    os.unlink(local_path)
 
 
 @contextlib.asynccontextmanager
@@ -599,23 +900,19 @@ async def staged_task_file(
     suffix: str = "",
     max_bytes: int = DEFAULT_MAX_FETCH_BYTES,
 ) -> AsyncIterator[tuple[str, str, int]]:
-    """Stage a task-container file inside ``ctx.scratch_dir`` (reusing bounded LRU cache
-    for files >= 1 MiB, and always deleting non-cached staging files in ``finally``)."""
-    data, cached_path, resolved, size_bytes = await _fetch_and_maybe_cache(
-        ctx, path, suffix=suffix, max_bytes=max_bytes
+    """Stage a task-container file inside ``ctx.scratch_dir`` with atomic lease pinning."""
+    data, local_path, resolved, size_bytes, is_cached = await _fetch_and_maybe_cache(
+        ctx, path, suffix=suffix, max_bytes=max_bytes, pin_cache=True
     )
-    if cached_path is not None:
-        with _CACHE_LOCK:
-            _ACTIVE_CACHE_PATHS[cached_path] = _ACTIVE_CACHE_PATHS.get(cached_path, 0) + 1
+    if local_path is not None:
         try:
-            yield cached_path, resolved, size_bytes
+            yield local_path, resolved, size_bytes
         finally:
-            with _CACHE_LOCK:
-                rem = _ACTIVE_CACHE_PATHS.get(cached_path, 1) - 1
-                if rem <= 0:
-                    _ACTIVE_CACHE_PATHS.pop(cached_path, None)
-                else:
-                    _ACTIVE_CACHE_PATHS[cached_path] = rem
+            if is_cached:
+                _unpin_cache_path(local_path)
+            else:
+                with contextlib.suppress(OSError):
+                    os.unlink(local_path)
         return
 
     assert data is not None
@@ -623,28 +920,24 @@ async def staged_task_file(
     if not suffix:
         _, ext = posixpath.splitext(resolved)
         suffix = ext if ext and len(ext) <= 12 else ".bin"
-    fd, local_path = tempfile.mkstemp(
-        prefix="aegis_stage_",
-        suffix=suffix,
-        dir=ctx.scratch_dir,
-    )
+    fd, stage_path = tempfile.mkstemp(prefix="aegis_stage_", suffix=suffix, dir=ctx.scratch_dir)
     try:
         with os.fdopen(fd, "wb") as fh:
             fh.write(data)
-        yield local_path, resolved, len(data)
+        yield stage_path, resolved, len(data)
     finally:
         with contextlib.suppress(OSError):
-            os.unlink(local_path)
+            os.unlink(stage_path)
 
 
 def _binary_hint(path: str, size: int) -> str:
     ext = posixpath.splitext(path)[1].lower()
     tool_map = {
         ".pdf": "inspect_pdf / render_pdf_page / extract_drawing_text",
-        ".xlsx": "audit_xlsx",
+        ".xlsx": "audit_xlsx / audit_constraint_register / audit_tables_reconcile",
         ".xlsm": "audit_xlsx",
         ".docx": "audit_docx",
-        ".zip": "audit_zip",
+        ".zip": "audit_zip / audit_constraint_register / audit_tables_reconcile",
         ".ifc": "audit_ifc",
         ".dxf": "audit_dxf",
     }
@@ -670,13 +963,126 @@ def _compute_effective_timeout(requested: int, ctx: ToolContext) -> tuple[int, s
             else None
         )
         return effective, note
-    # Inside finish margin: allow only a short command capped well before hard deadline
     fallback = max(1, min(clamped, int(max(1.0, left - 10.0))))
     note = (
         f"LOW TIME WARNING: only {max(0, int(left))}s left (inside {int(ctx.finish_margin_sec)}s "
         f"margin); command capped to {fallback}s — prioritize writing deliverables now"
     )
     return fallback, note
+
+
+async def _write_bytes_safely(
+    ctx: ToolContext,
+    resolved: str,
+    raw: bytes,
+    *,
+    append: bool = False,
+) -> tuple[int, int]:
+    """Write ``raw`` in <=8 MiB chunks; multi-chunk overwrites use atomic sibling temp + mv."""
+    if not raw:
+        total_size = await ctx.session.write_file(resolved, b"", append=append)
+        return total_size, 1
+
+    # Multi-chunk non-append overwrites: write to sibling temp file and atomically rename
+    # so cancellation mid-write cannot corrupt the prior deliverable checkpoint!
+    if not append and len(raw) > MAX_WRITE_CHUNK_BYTES:
+        parent_dir = posixpath.dirname(resolved) or "/"
+        tmp_remote = posixpath.join(parent_dir, f".aegis_tmp_{uuid.uuid4().hex[:12]}")
+        chunks_sent = 0
+        total_size = 0
+        try:
+            for start in range(0, len(raw), MAX_WRITE_CHUNK_BYTES):
+                chunk = raw[start : start + MAX_WRITE_CHUNK_BYTES]
+                total_size = await ctx.session.write_file(tmp_remote, chunk, append=(start > 0))
+                chunks_sent += 1
+            mv_res = await ctx.session.exec(
+                f"mv -f {shlex.quote(tmp_remote)} {shlex.quote(resolved)}",
+                timeout_sec=30,
+            )
+            if mv_res.get("exit_code", 1) == 0:
+                return total_size, chunks_sent
+        except BaseException:
+            with contextlib.suppress(Exception):
+                await ctx.session.exec(f"rm -f {shlex.quote(tmp_remote)}", timeout_sec=10)
+            raise
+        with contextlib.suppress(Exception):
+            await ctx.session.exec(f"rm -f {shlex.quote(tmp_remote)}", timeout_sec=10)
+
+    total_size = 0
+    chunks_sent = 0
+    for start in range(0, len(raw), MAX_WRITE_CHUNK_BYTES):
+        chunk = raw[start : start + MAX_WRITE_CHUNK_BYTES]
+        chunk_append = append or (start > 0)
+        total_size = await ctx.session.write_file(resolved, chunk, append=chunk_append)
+        chunks_sent += 1
+    return total_size, chunks_sent
+
+
+# ---------------------------------------------------------------------------
+# Fast O(N) edit helper (also offloadable to isolated worker for >256 KiB files)
+# ---------------------------------------------------------------------------
+
+
+def _apply_text_edit_sync(
+    text: str,
+    old_text: str,
+    new_text: str,
+    replace_all: bool,
+    resolved: str,
+) -> dict[str, Any]:
+    """Perform O(N) exact replacement with incremental line-number scan & 20 MiB output cap."""
+    count = text.count(old_text)
+    if count == 0:
+        return {"ok": False, "kind": "not_found", "matches": 0}
+
+    if count > 1 and not replace_all:
+        # O(N) incremental newline scan, stopping immediately after 20 matches!
+        line_nums: list[int] = []
+        pos = 0
+        prev_pos = 0
+        cur_line = 1
+        while len(line_nums) < 20:
+            idx = text.find(old_text, pos)
+            if idx == -1:
+                break
+            cur_line += text.count("\n", prev_pos, idx)
+            line_nums.append(cur_line)
+            prev_pos = idx
+            pos = idx + len(old_text)
+        return {"ok": False, "kind": "ambiguous", "matches": count, "lines": line_nums}
+
+    replacements = count if replace_all else 1
+    est_new_bytes = len(text.encode("utf-8")) + replacements * (
+        len(new_text.encode("utf-8")) - len(old_text.encode("utf-8"))
+    )
+    if est_new_bytes > MAX_EDIT_OUTPUT_BYTES:
+        return {
+            "ok": False,
+            "kind": "too_large",
+            "estimated_bytes": est_new_bytes,
+            "limit_bytes": MAX_EDIT_OUTPUT_BYTES,
+        }
+
+    first_idx = text.find(old_text)
+    edit_line = text.count("\n", 0, first_idx) + 1
+    if replace_all:
+        updated = text.replace(old_text, new_text)
+    else:
+        updated = text.replace(old_text, new_text, 1)
+
+    new_lines = updated.splitlines()
+    ctx_start = max(1, edit_line - 3)
+    added_span = max(1, new_text.count("\n") + 1)
+    ctx_end = min(len(new_lines), edit_line + added_span + 3)
+    snippet = "\n".join(f"{ln:6d}| {new_lines[ln - 1]}" for ln in range(ctx_start, ctx_end + 1))
+
+    return {
+        "ok": True,
+        "updated": updated,
+        "replacements": replacements,
+        "edit_line": edit_line,
+        "snippet": snippet,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -696,7 +1102,17 @@ async def handle_bash(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         return ToolResult(text=f"error: invalid timeout_sec {raw_timeout!r}", is_error=True)
 
     effective_timeout, cap_note = _compute_effective_timeout(req_timeout, ctx)
-    res = await ctx.session.exec(command, timeout_sec=effective_timeout)
+
+    # Auto-spill >100 KiB shell commands to a temp script to avoid Linux 128 KiB argv E2BIG
+    cmd_bytes = command.encode("utf-8")
+    if len(cmd_bytes) > _BASH_SPILL_BYTES:
+        tmp_script = f"/tmp/.aegis_cmd_{uuid.uuid4().hex[:12]}.sh"
+        await _write_bytes_safely(ctx, tmp_script, cmd_bytes, append=False)
+        qtmp = shlex.quote(tmp_script)
+        exec_cmd = f"bash {qtmp}; _aegis_ec=$?; rm -f {qtmp}; exit $_aegis_ec"
+        res = await ctx.session.exec(exec_cmd, timeout_sec=effective_timeout)
+    else:
+        res = await ctx.session.exec(command, timeout_sec=effective_timeout)
 
     exit_code = res.get("exit_code", -1)
     timed_out = bool(res.get("timed_out", False))
@@ -718,7 +1134,7 @@ async def handle_bash(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
 
     return ToolResult(
         text=body,
-        is_error=False,  # Non-zero exit codes are normal bash feedback, not tool dispatch errors
+        is_error=False,
         metadata={
             "exit_code": exit_code,
             "timed_out": timed_out,
@@ -733,33 +1149,39 @@ async def handle_read_file(args: dict[str, Any], ctx: ToolContext) -> ToolResult
     if not isinstance(path, str) or not path.strip():
         return ToolResult(text="error: 'path' must be a non-empty string", is_error=True)
 
-    data, resolved = await fetch_file_bytes(ctx, path)
-    mime = detect_image_mime(data)
-    if mime is not None:
-        crop = validate_crop_box(args.get("crop"))
-        label = resolved if crop is None else f"{resolved} crop {list(crop)}"
-        img_block, info = await asyncio.to_thread(
-            encode_image_for_vlm, data, label=label, crop=crop
-        )
-        summary = (
-            f"Image '{resolved}' ({info['mime_type']}, {info['orig_width']}x{info['orig_height']}"
-            + (f" -> {info['width']}x{info['height']}" if info["resized"] or info["cropped"] else "")
-            + f", {info['bytes']:,} bytes) attached for visual inspection."
-        )
-        return ToolResult(
-            text=summary,
-            images=[img_block],
-            metadata={"path": resolved, "kind": "image", **info},
-        )
+    async with staged_task_file(ctx, path) as (local_path, resolved, size_bytes):
+        with open(local_path, "rb") as fh:
+            head = fh.read(8192)
+        mime = detect_image_mime(head)
+        if mime is not None:
+            crop = validate_crop_box(args.get("crop"))
+            label = resolved if crop is None else f"{resolved} crop {list(crop)}"
+            img_block, info = await run_in_worker(
+                "aegis.tools.workspace:_encode_image_file_for_vlm_sync",
+                local_path,
+                label,
+                crop,
+                timeout_sec=25.0,
+            )
+            summary = (
+                f"Image '{resolved}' ({info['mime_type']}, {info['orig_width']}x{info['orig_height']}"
+                + (f" -> {info['width']}x{info['height']}" if info["resized"] or info["cropped"] else "")
+                + f", {info['bytes']:,} bytes) attached for visual inspection."
+            )
+            return ToolResult(
+                text=summary,
+                images=[img_block],
+                metadata={"path": resolved, "kind": "image", **info},
+            )
 
-    # Detect binary files (null byte in first 8 KB or invalid UTF-8 with high control-char ratio)
-    sample = data[:8192]
-    if b"\x00" in sample:
-        return ToolResult(
-            text=_binary_hint(resolved, len(data)),
-            is_error=False,
-            metadata={"path": resolved, "kind": "binary", "bytes": len(data)},
-        )
+        if b"\x00" in head:
+            return ToolResult(
+                text=_binary_hint(resolved, size_bytes),
+                is_error=False,
+                metadata={"path": resolved, "kind": "binary", "bytes": size_bytes},
+            )
+
+        data = await asyncio.to_thread(Path(local_path).read_bytes)
 
     try:
         text = data.decode("utf-8")
@@ -811,7 +1233,7 @@ async def handle_read_file(args: dict[str, Any], ctx: ToolContext) -> ToolResult
 async def handle_write_file(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     path = args.get("path")
     content = args.get("content")
-    append = bool(args.get("append", False))
+    append = strict_bool(args.get("append", False), "append", default=False)
     if not isinstance(path, str) or not path.strip():
         return ToolResult(text="error: 'path' must be a non-empty string", is_error=True)
     if not isinstance(content, str):
@@ -819,18 +1241,7 @@ async def handle_write_file(args: dict[str, Any], ctx: ToolContext) -> ToolResul
 
     resolved = resolve_path(path, ctx.workdir)
     raw = content.encode("utf-8")
-    total_size = 0
-    chunks_sent = 0
-
-    if not raw:
-        total_size = await ctx.session.write_file(resolved, b"", append=append)
-        chunks_sent = 1
-    else:
-        for start in range(0, len(raw), MAX_WRITE_CHUNK_BYTES):
-            chunk = raw[start : start + MAX_WRITE_CHUNK_BYTES]
-            chunk_append = append or (start > 0)
-            total_size = await ctx.session.write_file(resolved, chunk, append=chunk_append)
-            chunks_sent += 1
+    total_size, chunks_sent = await _write_bytes_safely(ctx, resolved, raw, append=append)
 
     action = "Appended" if append else "Wrote"
     return ToolResult(
@@ -849,7 +1260,7 @@ async def handle_edit_file(args: dict[str, Any], ctx: ToolContext) -> ToolResult
     path = args.get("path")
     old_text = args.get("old_text")
     new_text = args.get("new_text")
-    replace_all = bool(args.get("replace_all", False))
+    replace_all = strict_bool(args.get("replace_all", False), "replace_all", default=False)
 
     if not isinstance(path, str) or not path.strip():
         return ToolResult(text="error: 'path' must be a non-empty string", is_error=True)
@@ -865,66 +1276,64 @@ async def handle_edit_file(args: dict[str, Any], ctx: ToolContext) -> ToolResult
             is_error=True,
         )
     text = data.decode("utf-8")
-    count = text.count(old_text)
-    if count == 0:
-        return ToolResult(
-            text=(
-                f"error: old_text not found in '{resolved}'. "
-                "Use read_file to verify exact whitespace and line breaks."
-            ),
-            is_error=True,
-            metadata={"path": resolved, "matches": 0},
-        )
-    if count > 1 and not replace_all:
-        # Find 1-indexed line numbers of every occurrence to help the caller narrow context
-        line_nums: list[int] = []
-        pos = 0
-        while True:
-            idx = text.find(old_text, pos)
-            if idx == -1:
-                break
-            line_nums.append(text.count("\n", 0, idx) + 1)
-            pos = idx + len(old_text)
-        return ToolResult(
-            text=(
-                f"error: old_text matched {count} times in '{resolved}' "
-                f"(lines {line_nums[:20]}). Provide more surrounding context or set replace_all=true."
-            ),
-            is_error=True,
-            metadata={"path": resolved, "matches": count, "lines": line_nums[:20]},
-        )
 
-    first_idx = text.find(old_text)
-    edit_line = text.count("\n", 0, first_idx) + 1
-    if replace_all:
-        updated = text.replace(old_text, new_text)
-        replacements = count
+    # Offload edits on >256 KiB files to the isolated worker so the asyncio loop never stalls
+    if len(data) > 256 * 1024:
+        res_edit = await run_in_worker(
+            "aegis.tools.workspace:_apply_text_edit_sync",
+            text,
+            old_text,
+            new_text,
+            replace_all,
+            resolved,
+            timeout_sec=20.0,
+        )
     else:
-        updated = text.replace(old_text, new_text, 1)
-        replacements = 1
+        res_edit = _apply_text_edit_sync(text, old_text, new_text, replace_all, resolved)
 
-    raw = updated.encode("utf-8")
-    total_size = 0
-    for start in range(0, max(len(raw), 1), MAX_WRITE_CHUNK_BYTES):
-        chunk = raw[start : start + MAX_WRITE_CHUNK_BYTES]
-        total_size = await ctx.session.write_file(resolved, chunk, append=(start > 0))
+    if not res_edit["ok"]:
+        kind = res_edit["kind"]
+        if kind == "not_found":
+            return ToolResult(
+                text=(
+                    f"error: old_text not found in '{resolved}'. "
+                    "Use read_file to verify exact whitespace and line breaks."
+                ),
+                is_error=True,
+                metadata={"path": resolved, "matches": 0},
+            )
+        if kind == "ambiguous":
+            count = res_edit["matches"]
+            line_nums = res_edit["lines"]
+            return ToolResult(
+                text=(
+                    f"error: old_text matched {count} times in '{resolved}' "
+                    f"(first lines {line_nums}). Provide more surrounding context or set replace_all=true."
+                ),
+                is_error=True,
+                metadata={"path": resolved, "matches": count, "lines": line_nums},
+            )
+        return ToolResult(
+            text=(
+                f"error: edit_file output ({res_edit['estimated_bytes']:,} bytes) exceeds "
+                f"safety cap ({res_edit['limit_bytes']:,} bytes) on '{resolved}'."
+            ),
+            is_error=True,
+            metadata={"path": resolved, **res_edit},
+        )
 
-    # Build concise line-numbered context snippet around the first edit
-    new_lines = updated.splitlines()
-    ctx_start = max(1, edit_line - 3)
-    added_span = max(1, new_text.count("\n") + 1)
-    ctx_end = min(len(new_lines), edit_line + added_span + 3)
-    snippet = "\n".join(f"{ln:6d}| {new_lines[ln - 1]}" for ln in range(ctx_start, ctx_end + 1))
+    raw = res_edit["updated"].encode("utf-8")
+    total_size, _ = await _write_bytes_safely(ctx, resolved, raw, append=False)
 
     return ToolResult(
         text=(
-            f"Edited '{resolved}': replaced {replacements} occurrence(s) "
-            f"(new size: {total_size:,} bytes).\nContext around line {edit_line}:\n{snippet}"
+            f"Edited '{resolved}': replaced {res_edit['replacements']} occurrence(s) "
+            f"(new size: {total_size:,} bytes).\nContext around line {res_edit['edit_line']}:\n{res_edit['snippet']}"
         ),
         metadata={
             "path": resolved,
-            "replacements": replacements,
-            "edit_line": edit_line,
+            "replacements": res_edit["replacements"],
+            "edit_line": res_edit["edit_line"],
             "total_size": total_size,
         },
     )
@@ -934,27 +1343,33 @@ async def handle_list_files(args: dict[str, Any], ctx: ToolContext) -> ToolResul
     path = args.get("path", ".")
     max_depth = max(1, min(10, int(args.get("max_depth", 4))))
     max_entries = max(1, min(1000, int(args.get("max_entries", 300))))
+    cursor = max(0, int(args.get("cursor", 0)))
     pattern = args.get("pattern")
     resolved = resolve_path(str(path), ctx.workdir)
 
     py_script = (
         "import fnmatch, json, os, sys\n"
-        "root, max_d, max_n, pat = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]\n"
+        "root, max_d, max_n, pat, cur, max_b = (\n"
+        "    sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4], int(sys.argv[5]), int(sys.argv[6])\n"
+        ")\n"
         "skip = {'.git', '__pycache__', 'node_modules', '.venv', '.pytest_cache'}\n"
         "if not os.path.exists(root):\n"
         "    print(json.dumps({'error': f'path does not exist: {root}'})); sys.exit(0)\n"
-        "entries = []; truncated = False\n"
+        "entries = []; truncated = False; matched_idx = 0; byte_budget = 256\n"
         "root_norm = os.path.normpath(root)\n"
         "base_depth = 0 if root_norm == '/' else root_norm.count(os.sep)\n"
         "for dirpath, dirnames, filenames in os.walk(root_norm):\n"
         "    dirnames[:] = sorted(d for d in dirnames if d not in skip)\n"
         "    depth = (0 if dirpath == '/' else dirpath.count(os.sep)) - base_depth\n"
         "    if depth >= max_d:\n"
-        "        dirnames[:]=[]\n"
+        "        dirnames[:] = []\n"
         "    for fn in sorted(filenames):\n"
         "        full = os.path.join(dirpath, fn)\n"
         "        rel = os.path.relpath(full, root_norm)\n"
         "        if pat and not (fnmatch.fnmatch(fn, pat) or fnmatch.fnmatch(rel, pat)):\n"
+        "            continue\n"
+        "        if matched_idx < cur:\n"
+        "            matched_idx += 1\n"
         "            continue\n"
         "        try:\n"
         "            st = os.lstat(full)\n"
@@ -963,17 +1378,23 @@ async def handle_list_files(args: dict[str, Any], ctx: ToolContext) -> ToolResul
         "        except OSError:\n"
         "            sz, is_link = -1, False\n"
         "        clean_rel = rel.encode('utf-8', 'replace').decode('utf-8')\n"
-        "        entries.append({'path': clean_rel, 'size': sz, 'symlink': is_link})\n"
-        "        if len(entries) >= max_n:\n"
+        "        item = {'path': clean_rel, 'size': sz, 'symlink': is_link}\n"
+        "        item_bytes = len(json.dumps(item, separators=(',', ':'), ensure_ascii=False).encode('utf-8')) + 2\n"
+        "        if entries and (len(entries) >= max_n or byte_budget + item_bytes > max_b):\n"
         "            truncated = True; break\n"
+        "        entries.append(item)\n"
+        "        byte_budget += item_bytes\n"
+        "        matched_idx += 1\n"
         "    if truncated:\n"
         "        break\n"
         "clean_root = root_norm.encode('utf-8', 'replace').decode('utf-8')\n"
-        "print(json.dumps({'root': clean_root, 'count': len(entries), 'truncated': truncated, 'files': entries}))\n"
+        "next_cur = (cur + len(entries)) if truncated else None\n"
+        "print(json.dumps({'root': clean_root, 'count': len(entries), 'cursor': cur, 'next_cursor': next_cur, 'truncated': truncated, 'files': entries}, separators=(',', ':')))\n"
     )
     cmd = (
         f"python3 -c {shlex.quote(py_script)} "
-        f"{shlex.quote(resolved)} {max_depth} {max_entries} {shlex.quote(str(pattern or ''))}"
+        f"{shlex.quote(resolved)} {max_depth} {max_entries} "
+        f"{shlex.quote(str(pattern or ''))} {cursor} {_LIST_FILES_MAX_JSON_BYTES}"
     )
     res = await ctx.session.exec(cmd, timeout_sec=30)
     if res.get("exit_code", 1) != 0:
@@ -985,17 +1406,24 @@ async def handle_list_files(args: dict[str, Any], ctx: ToolContext) -> ToolResul
     try:
         payload = json.loads(raw_out.splitlines()[-1])
     except (IndexError, json.JSONDecodeError):
-        return ToolResult(text=f"error: unexpected list_files output: {raw_out[:500]}", is_error=True)
+        return ToolResult(
+            text=f"error: unexpected list_files output: {raw_out[:500]}",
+            is_error=True,
+            metadata={"truncated": bool(res.get("truncated", False)), "parse_error": True},
+        )
 
     if "error" in payload:
         return ToolResult(text=f"error: {payload['error']}", is_error=True)
 
     files = payload.get("files", [])
-    lines = [
-        f"Directory: {payload['root']} ({payload['count']} files"
-        + (", truncated" if payload.get("truncated") else "")
-        + ")"
-    ]
+    is_trunc = bool(payload.get("truncated")) or bool(res.get("truncated"))
+    next_cursor = payload.get("next_cursor")
+    header_suffix = (
+        f", truncated — pass cursor={next_cursor} to continue"
+        if is_trunc and next_cursor is not None
+        else (", truncated" if is_trunc else "")
+    )
+    lines = [f"Directory: {payload['root']} ({payload['count']} files{header_suffix})"]
     for entry in files:
         suffix = " [SYMLINK]" if entry.get("symlink") else ""
         lines.append(f"  {entry['size']:>10,d} B  {sanitize_utf8(str(entry['path']))}{suffix}")
@@ -1004,7 +1432,9 @@ async def handle_list_files(args: dict[str, Any], ctx: ToolContext) -> ToolResul
         metadata={
             "root": payload["root"],
             "count": payload["count"],
-            "truncated": bool(payload.get("truncated")),
+            "cursor": cursor,
+            "next_cursor": next_cursor,
+            "truncated": is_trunc,
         },
     )
 
@@ -1149,8 +1579,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "list_files",
             "description": (
-                "Fast deterministic workspace inventory listing files and byte sizes "
-                "inside the task container."
+                "Fast byte-paginated deterministic workspace inventory listing files and byte sizes "
+                "inside the task container (never overflows the 100 KiB exec cap)."
             ),
             "parameters": {
                 "type": "object",
@@ -1169,6 +1599,11 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                         "type": "integer",
                         "description": "Maximum number of files returned (default 300, max 1000).",
                         "default": 300,
+                    },
+                    "cursor": {
+                        "type": "integer",
+                        "description": "Pagination offset returned as next_cursor on truncated listings (default 0).",
+                        "default": 0,
                     },
                     "pattern": {
                         "type": "string",

@@ -1,10 +1,12 @@
-"""AEGIS-PLE 4-Phase Licensed-Engineer Agent Orchestrator."""
+"""AEGIS-PLE v3.0 4-Phase Licensed-Engineer Agent Orchestrator."""
 
 from __future__ import annotations
 
 import asyncio
 import dataclasses
+import json
 import re
+import shlex
 import sys
 from typing import Any
 
@@ -22,6 +24,7 @@ from aegis.llm_client import (
     OutOfTime,
     Reply,
     append_tool_results,
+    coerce_strict_tool_args,
     parse_tool_arguments,
     visible_text,
 )
@@ -37,12 +40,14 @@ import taskbridge
 
 MAX_CONSECUTIVE_EMPTY = 2
 MAX_LENGTH_STEPDOWNS = 3
+STEPDOWN_HOLD_TURNS = 3
 MAX_DELIVERABLE_GUARD_RETRIES = 2
 MAX_INTAKE_TURNS = 14
 MAX_VERIFIER_TURNS = 10
+MAX_TRIVIAL_TURNS = 25
 HARD_WRAPUP_LEAD_TURNS = 15
-MIN_VERIFIER_TIME_SEC = 180.0
-MIN_VERIFIER_SHARE = 0.15
+MIN_VERIFIER_TIME_SEC = 300.0
+WRAPUP_MAX_SEC = 90.0
 EARLY_CHECKPOINT_ELAPSED_SHARE = 0.25
 EARLY_CHECKPOINT_MAX_ELAPSED_SEC = 35 * 60.0
 EARLY_CHECKPOINT_TURN = 40
@@ -57,10 +62,24 @@ SUBSTANTIAL_SUMMARY_CHARS = 200
 
 COMPLEX_TASK_KEYWORDS_RE = re.compile(
     r"\.(?:ifc|dxf|xlsx|docx|pdf|zip|csv)\b"
-    r"|\b(?:submission\.zip|solution\.py|task\.md|pdf|drawing|plan|memo|spec"
-    r"|specification|model|design|report|schedule|audit|calculate|asce|aisc|aci"
-    r"|nfpa|ashrae|nec|ibc|ufgs|openproject|nextcloud|witness|diaphragm"
-    r"|foundation|conveyance|takeoff|routing|cooling)\b",
+    r"|\b(?:submission\.zip|solution\.py|task\.md|instructions\.md|prompt\.md"
+    r"|pdf|drawing|plan|memo|spec|specification|model|design|report|schedule"
+    r"|audit|calculate|asce|aisc|aci|nfpa|ashrae|nec|ibc|ufgs|openproject"
+    r"|nextcloud|witness|diaphragm|foundation|conveyance|takeoff|routing"
+    r"|cooling)\b",
+    re.I,
+)
+
+VERDICT_DEFECT_RE = re.compile(
+    r"\[CRITICAL(?:\s+G-GATE)?\]"
+    r"|CRITICAL\s+G-GATE"
+    r"|\b(?:FAIL(?:ED|S)?|DEFECT(?:S)?|CRITICAL\s+ROW\s+MISSING|BLOCKER)\b",
+    re.I,
+)
+VERDICT_NEGATED_RE = re.compile(
+    r"\b(?:0|zero|no|none|without)\s+(?:\w+\s+){0,3}(?:critical\s+(?:g-gate\s+)?)?(?:defects?|fail(?:ed|ure|ures|s)?|blockers?|issues?)"
+    r"|\ball\s+(?:\[?critical(?:\s+g-gate)?\]?\s+)?(?:\w+\s+){0,2}(?:checks?|gates?|items?|deliverables?)\s+(?:pass(?:ed|ing)?|verified|clear|met|satisfied)\b"
+    r"|\bno\s+\[?critical(?:\s+g-gate)?\]?\s+(?:defects?|issues?|failures?|blockers?)",
     re.I,
 )
 
@@ -78,10 +97,10 @@ Do NOT create or modify any files. Inspect the workspace, drawings, PDFs, spread
 Produce a concise, actionable **Engineering Plan & Constraint Ledger** containing:
 1. **Exact Deliverables & Schema**: Every required output file path, archive layout (`submission.zip`, `solution.py`, DOCX/XLSX/DXF/IFC/PDF), exact column/sheet/property-set schema, and required live world-app updates/writebacks.
 2. **Live World-App Sweep (When MCP Servers Are Connected)**: If MCP servers are active, run a batched `mcp_find` sweep across active app domains (`mail`, `calendar`, `wiki`, `openproject`, `nextcloud`, `excel`, `word`, `filesystem`) and query key read-only endpoints to log ALL live overrides, emails, tickets, queue statuses, and register files in the Constraint Ledger so neither Solve nor Verifier misses world-app state.
-3. **Exhaustive Document-to-Register Inventory & Atomic Rows**: Catalog EVERY governing input document, geometric/footprint/parapet/opening/elevation parameter, as-built deviation, superseded-document exclusion, procurement/stock limit, environmental/effluent/chemical permit limit, and code/load input. Whenever a deliverable includes a constraint register, compliance matrix, or schedule register, enforce the **Atomic Constraint-Register Rule**: (a) **one atomic numeric limit per row** (never pack multiple distinct numeric limits/counts into one row), (b) **cite literal printed code coefficients & equation constants verbatim** (not prose-only paraphrases or derived-only values), (c) **per-document clause attribution** (log every governing criteria/specification clause under its own document ID & clause number, even if a drawing also notes it), and (d) **log primary member capacities alongside splice/connection/anchorage limits**.
+3. **Exhaustive Document-to-Register Inventory & Clause-First Atomic Rows**: Catalog EVERY active governing input document (distinguishing superseded/archive documents), project Basis-of-Design catalogue/spec allowances, geometric/footprint/parapet/opening/elevation parameter, as-built deviation, procurement/stock limit, environmental/effluent/chemical permit limit, and code/load input. Whenever a deliverable includes a constraint register, compliance matrix, or schedule register, enforce the **Atomic Constraint-Register Rule**: (a) **one atomic numeric limit per row** (never pack multiple distinct numeric limits/counts into one row), (b) **cite literal printed code coefficients & equation constants verbatim** (not prose-only paraphrases or derived-only values), (c) **per-document clause attribution** (log every governing criteria/specification clause under its own document ID & clause number, even if a drawing also notes it), and (d) **log primary member capacities alongside splice/connection/anchorage limits**.
 4. **Hard Safety / Feasibility Gates (`G`-Gates)**: List EVERY pass/fail constraint across ALL operating and construction stages (gravity, lateral, wind, seismic, erection, turnover/in-service equipment online vs bypassed, drained vs undrained), zero clash / zero sub-mm (`0.1 mm`) solid penetration, strict sub-interval band inclusion (`[declared_min, declared_max] ⊆ [spec_min, spec_max]`), and required live-app updates.
-5. **Exact Demands vs Conservative Sizing Rules**: Distinguish (a) reported demand & governing-scenario columns (must be exact derived values, never envelope substitutes) from (b) sized capacities, counts, and geometry (target `>= 10%` safety margin / `DCR <= 0.88–0.90`, endpoint-inclusive fencepost counts `ceil(L/s) + 1`, and a `2–5 mm` physical clearance gap between adjacent extruded MEP/solid segments so triangle-mesh BVH checkers see zero penetration and zero `0.000 mm` coplanar face contact).
-6. **Verification Plan**: Exact independent calculations and deterministic audit tools (`audit_ifc`, `audit_xlsx`, `audit_dxf`, `audit_docx`, `audit_zip`, `render_pdf_page`, `verify_units_math`) to run before sign-off.
+5. **Exact Demands vs Two-Tier Sizing & Envelope Rules**: Distinguish (a) reported demand & governing-scenario columns (must be exact derived values, never envelope substitutes), (b) **Tier-1 discrete code/catalog sizing** (strictly satisfy `DCR <= 1.00` using exact code-derated capacities and optimize cost across ALL project-permitted methods/materials — never discard a compliant lower-cost catalog option for an artificial `90%` cap), and (c) **Tier-2 physical envelopes & continuous physics** (measure geometric clearances from outer physical solid/trench/conduit envelopes, keep a `2–5 mm` clearance gap between adjacent extruded MEP/solid segments so triangle-mesh BVH checkers see zero `0.000 mm` coplanar contact, use endpoint-inclusive fencepost counts `ceil(L/s) + 1`, and apply `5–10%` buffers only on continuous-physics/geotech/drift/PDE sensitivities).
+6. **Verification Plan**: Exact independent calculations and deterministic audit tools (`audit_constraint_register`, `audit_tables_reconcile`, `audit_ifc`, `audit_xlsx`, `audit_dxf`, `audit_docx`, `audit_zip`, `render_pdf_page`, `verify_units_math`) to run before sign-off.
 Be thorough yet concise (target <= 1200 words)."""
 
 WORKER_SYSTEM_PROMPT = """\
@@ -89,24 +108,27 @@ You are a **Licensed Professional Engineer (Phase 2 — Execution)** solving an 
 {mcp_section}
 
 ### Licensed-Engineer Operating Discipline
-1. **Hard Gates First (`G=1`)**: Satisfy EVERY hard safety, code, geometry, schema, permit, and live-app constraint before optimizing cost/weight. Passing `G=1` at modest extra cost vastly outperforms an infeasible `G=0` minimum-cost design. Never leave a known violation unresolved.
-2. **Exact Reported Demands vs Conservative Sized Capacities**:
+1. **Hard Gates First (`G=1`), Project-Catalogue Precedence & Cost Optimality**:
+   - Satisfy EVERY hard safety, code, geometry, schema, permit, and live-app constraint before optimizing cost/weight. Passing `G=1` at modest extra cost vastly outperforms an infeasible `G=0` minimum-cost design. Never leave a known violation unresolved.
+   - **Project Basis-of-Design & Catalogue Precedence**: Project-supplied specifications, approved vendor catalogues, and owner-authorized value-engineering options govern within the scope of the project package. If an external textbook code has a tension with a project-authorized catalogue item (and no substitute exists in the catalogue), **keep full priced/scheduled coverage using the project-authorized option** and document the qualification clearly in `design_basis.md` and the register — NEVER delete scheduled scope or abandon permitted cost-optimal options unnecessarily.
+2. **Exact Reported Demands vs Two-Tier Margin Policy**:
    - **Never distort reported demand or governing-scenario columns** with conservative envelope substitutes — report exact derived demands for each zone/circuit/stage and verify the true governing scenario across ALL load and operating stages (gravity, lateral, wind, seismic, erection, turnover/in-service equipment online vs bypassed, drained vs undrained).
    - **Exact Unrounded Subtotals & Confirmed-vs-Ambiguous Reconciliation**: NEVER round intermediate line items before summing subtotals — carry full precision through intermediate calculations and apply specification rounding ONLY at final summary/bond/total lines. Keep ambiguous or unverified scope/methodology assumptions (where governing inputs are missing) as clearly quantified sensitivity flags rather than silently overwriting confirmed baseline line items.
-   - **Apply safety margins strictly in sizing, capacity, counts, and geometry**: target **`>= 10%` design margin (`DCR <= 0.88–0.90`)** on governing capacity, drift, head, and ΔP limits; use **conservative endpoint-inclusive fencepost counts** (`ceil(L/s) + 1` whenever connectors/supports are required at both panel/member ends); enforce **strict sub-interval band inclusion** (`[declared_min, declared_max] ⊆ [spec_min, spec_max]`); verify ALL environmental/effluent/chemical/material-compatibility permit limits; verify **groundwater/buoyancy/submerged-unit-weight corrections** in geotechnical bearing and uplift calculations so reported allowable capacities never exceed groundwater-corrected values (and explicitly cite & justify every adopted governing parameter in `design_basis.md`); and **leave a `2–5 mm` physical clearance gap between adjacent extruded MEP/solid segments (zero `>0 mm` penetration AND zero `0.000 mm` exact coplanar face contact, which triangle-mesh BVH clash checkers flag as hard clashes, while staying well within connectivity tolerances)**!
-3. **Exhaustive Document-to-Register Traceability & Atomic Constraint-Register Rule**: Whenever a deliverable includes a constraint register, compliance matrix, or schedule register, verify 100% traceability across EVERY governing input document, geometric/footprint/parapet/opening/elevation parameter, as-built deviation, superseded-document exclusion, procurement/stock limit, code/load input, and deliverable format rule — missing even one governing row can zero `G` even when the physical design satisfies it. Strictly follow all four atomic register rules:
+   - **Tier 1 — Deterministic Discrete Code/Catalog Sizing (`DCR <= 1.00`)**: For discrete standard catalog selections (conductors, pipes, equipment sizes, permitted routing/conveyance methods) governed by deterministic code formulas/tables, strictly satisfy every hard limit (`DCR <= 1.00` using exact code-derated capacities) and **optimize total cost/objective across ALL project-permitted methods and materials** — NEVER reject a strictly code-compliant lower-cost catalog size or permitted method purely to chase an artificial `90%` utilization cap!
+   - **Tier 2 — Outer Physical Envelopes & Continuous-Physics Buffers**: Always check clearances/separations from **outer physical solid/trench/conduit/equipment envelopes** (never centerlines) with a positive geometric margin above hard minimum separations; reserve `5–10%` capacity/response buffers (`DCR <= 0.90–0.95`) strictly for continuous-physics calculations sensitive to modeling/discretization (geotechnical bearing/uplift, structural drift/deflection, thermal/hydraulic PDEs); use **conservative endpoint-inclusive fencepost counts** (`ceil(L/s) + 1` whenever connectors/supports are required at both panel/member ends); enforce **strict sub-interval band inclusion** (`[declared_min, declared_max] ⊆ [spec_min, spec_max]`); verify ALL environmental/effluent/chemical/material-compatibility permit limits; verify **groundwater/buoyancy/submerged-unit-weight corrections** in geotechnical bearing and uplift calculations so reported allowable capacities never exceed groundwater-corrected values (and explicitly cite & justify every adopted governing parameter in `design_basis.md`); and **leave a `2–5 mm` physical clearance gap between adjacent extruded MEP/solid segments (zero `>0 mm` penetration AND zero `0.000 mm` exact coplanar face contact, which triangle-mesh BVH clash checkers flag as hard clashes, while staying well within connectivity tolerances)**!
+3. **Clause-First Document-to-Register Traceability & Atomic Constraint-Register Rule**: Whenever a deliverable includes a constraint register, compliance matrix, or schedule register, build it **clause-first across 100% of active governing documents BEFORE expanding repetitive lookup-table rows** — verify 100% traceability across EVERY active criteria/RFP/spec/addendum/drawing-note document, geometric/footprint/parapet/opening/elevation parameter, as-built deviation, superseded-document exclusion, procurement/stock limit, code/load input, and deliverable format rule. Missing even one governing row can zero `G` even when the physical design satisfies it. Strictly follow all atomic register rules:
    - **One atomic numeric limit per row**: NEVER pack multiple distinct numeric limits or counts into a single register row (packed rows trigger automated numeric-contradiction checks and void the entire row — split every distinct limit into its own row!).
    - **Cite literal printed code coefficients & equation constants verbatim**: Preserve the exact printed coefficient, factor, or equation constant from the governing clause (never substitute prose-only paraphrases or derived-only pressures/forces).
    - **Per-document clause attribution**: Log every governing criteria/specification clause under its own document ID and clause number (do not rely solely on a drawing note when a criteria spec also enforces it).
    - **Primary member + connection capacities**: Explicitly log primary member capacities alongside splice/connection/anchorage limits.
-   - **Register Row-Cap Triage**: When trimming an atomic constraint register to fit a row cap (e.g., `<= 150` rows), ALWAYS preserve compact numeric clauses from primary governing criteria/code documents FIRST and drop redundant administrative/transmittal/prose rows first.
-4. **Deterministic Tools & Multimodal Inspection**:
+   - **Register Row-Cap Triage**: When trimming an atomic constraint register to fit a row cap (e.g., `<= 150` rows), ALWAYS preserve compact numeric clauses from primary governing criteria/code documents FIRST and drop redundant administrative/transmittal/prose/lookup-table rows first.
+4. **Deterministic Tools, Cross-Table Reconciliation & Multimodal Inspection**:
    - Use `inspect_pdf` and `render_pdf_page` (with high-DPI crops) to visually inspect dense drawings, schedules, legends, and callouts — never guess from unreadable text alone.
    - Use `bash` with Python (`numpy`/`scipy`/`sympy`/`pint`) for parametric calculations and `verify_units_math` for dimensional sanity checks.
-   - Run `audit_ifc` (checking `0.1 mm` micro-overlaps, clashes, clearances, and `Pset_*`), `audit_dxf`, `audit_xlsx` (zero `#REF!`/`#DIV/0!`/`#VALUE!`/`#NAME?`/`#N/A`), `audit_docx`, and `audit_zip` on EVERY deliverable you generate before finishing.
-5. **Live World-App Resilience**: If live MCP servers exist, consult them for authoritative project records and complete all required writebacks/updates. If an endpoint returns 401/403, NEVER abort — inspect workspace files, emails, env vars, or `/tmp/apps_start.log` to recover credentials or proceed with all achievable deliverables.
+   - **Mandatory Pre-Exit Audit Gate**: Before finishing Phase 2, ALWAYS run the deterministic audits applicable to your deliverables: `audit_tables_reconcile` (verifying 100% key-set equality across locations/takeoff/BOM/schedules, `1×` parent enclosure vs `k×` sub-device multiplicities, line arithmetic, and totals), `audit_constraint_register` (100% active governing-document coverage, row cap, zero packed multi-limit rows), `audit_ifc` (true triangle-mesh BVH clash check across ALL classes for `0.1 mm` micro-overlaps & `0.000 mm` coplanar contact, clearances, and `Pset_*`), `audit_dxf`, `audit_xlsx` (zero `#REF!`/`#DIV/0!`/`#VALUE!`/`#NAME?`/`#N/A`), `audit_docx`, and `audit_zip`!
+5. **Live World-App Resilience**: If live MCP servers exist, consult them for authoritative project records and complete all required writebacks/updates using `read -> compare -> write -> readback` verification. If an endpoint returns 401/403, NEVER abort — inspect workspace files, emails, env vars, or `/tmp/apps_start.log` to recover credentials or proceed with all achievable deliverables.
 6. **Early Checkpoint Deliverable**: Write and verify a complete, valid v1 of all required deliverables early BEFORE spending remaining time optimizing. Never let a timeout leave missing deliverables!
-7. **Rubric-Ready Final Summary**: End with a clear, structured engineering summary listing every deliverable path, key verified numerical results with units, hard-gate compliance checks, and live-app updates performed (your final message is read by graders!)."""
+7. **Rubric-Ready Final Summary**: End with a clear, structured engineering summary listing every deliverable path, key verified numerical results with units, hard-gate compliance checks, deterministic audit tool outcomes, and live-app updates performed (your final message is read by graders!)."""
 
 VERIFIER_SYSTEM_PROMPT = """\
 You are an **Independent Peer-Review Engineer (Phase 3 — Disciplined Single-Pass Adversarial Verifier, Read-Only)** auditing completed deliverables in `{workdir}` (no internet access).
@@ -114,32 +136,46 @@ You have NOT seen the worker's internal derivation — treat every claim skeptic
 Do NOT create or modify any files.
 {mcp_section}
 
+### Project-Catalogue & Basis-of-Design Precedence Rule (CRITICAL ANTI-SELF-INJURY GUARD)
+- **Project-supplied Basis-of-Design specifications, approved vendor catalogues, and owner-authorized value-engineering options govern within the project package.**
+- **NEVER issue a `[CRITICAL G-GATE]` demanding removal of a project-catalogue item, deletion of priced/scheduled scope, or a full-package material swap solely due to a generic external-code tension when the project spec permits that option and provides no compliant catalogue substitute!**
+- If an external-code caveat exists (e.g., alloy grade, missing accessory price, pending submittal confirmation), verify that the worker documented the caveat clearly in `design_basis.md` / the constraint register while retaining full priced, reconciled scope — do NOT force a destructive redesign or `>5%` cost blow-up unless a governing project document explicitly forbids the selected option!
+
 ### Adversarial Audit Checklist (Strict Priority Order)
-1. **Deliverable Paths, Schemas, Formula Health, Cross-File Reconciliation & Sub-mm Geometry/IFC Clashes**:
-   - Verify every required file path exists, is non-empty, and matches exact naming/schema (`audit_zip` for ZIPs — zero-byte files, symlinks, missing members; `audit_xlsx` — zero `#REF!`/`#DIV/0!`/`#VALUE!`/`#NAME?`/`#N/A` errors, live formulas intact; `audit_docx`; `audit_dxf`).
-   - **Cross-File Reconciliation & Spec Legality**: Cross-reconcile item/mark/condition counts, totals, and material/assembly classifications across ALL related CSV/XLSX/MD deliverables (e.g., BOM vs locations vs takeoff/schedules) and verify every assigned assembly/material against governing specification legality tables.
-   - For IFC/MEP deliverables, run `audit_ifc` and verify schema validity, exact `Pset_*` names/values, elevation/headroom clearances, connectivity, and **ZERO clashes, ZERO sub-mm (`>= 0.1 mm`) solid overlaps, AND ZERO `0.000 mm` exact coplanar face contact** — verify adjacent extruded MEP/solid segments leave a **`2–5 mm` physical clearance gap** (zero `>0 mm` penetration AND zero `0.000 mm` exact coplanar face contact, which triangle-mesh BVH clash checkers flag as hard clashes, while staying well within connectivity tolerances)!
-2. **Operating-Stage & Construction-Stage Transitions**:
+1. **Deterministic Audit Tools First (Run Immediately!)**:
+   - Run `audit_zip` (archive integrity, required paths, zero-byte/symlink check), `audit_xlsx` (zero `#REF!`/`#DIV/0!`/`#VALUE!`/`#NAME?`/`#N/A`, live formulas intact), `audit_docx`, `audit_dxf`, **`audit_tables_reconcile`** (cross-reconcile linked CSV/XLSX/MD deliverables for 100% key-set equality, verify assigned assemblies/materials against governing specification legality tables, `1×` parent enclosure vs `k×` sub-device multiplicities, line arithmetic, and summary totals), and **`audit_constraint_register`** (100% active governing-document coverage, row cap, zero packed multi-limit rows).
+   - For IFC/MEP deliverables, run `audit_ifc` and verify schema validity, exact `Pset_*` names/values, elevation/headroom clearances, connectivity, and **ZERO clashes, ZERO sub-mm (`>= 0.1 mm`) solid overlaps, AND ZERO `0.000 mm` exact coplanar face contact** across ALL physical classes — verify adjacent extruded MEP/solid segments leave a **`2–5 mm` physical clearance gap** (zero `>0 mm` penetration AND zero `0.000 mm` exact coplanar face contact, which triangle-mesh BVH clash checkers flag as hard clashes, while staying well within connectivity tolerances)!
+2. **Operating-Stage, Construction-Stage & Outer-Envelope Clearances**:
    - Independently verify ALL governing stages — erection vs service, bypassed vs online equipment at turnover/commissioning, drained vs undrained, groundwater/buoyancy/submerged-unit-weight bearing & uplift corrections (ensuring reported allowable capacities never exceed groundwater-corrected values and every adopted governing parameter is explicitly cited & justified in `design_basis.md`), and gravity vs combined lateral/wind/seismic.
+   - Verify geometric clearances and separations from **outer physical envelopes** (ductbank/trench/conduit/equipment edges, never centerlines) against every obstacle!
 3. **Permit / Effluent / Chemical / Band Inclusion & Exact Reported Demands**:
    - Verify strict sub-interval band inclusion (`[declared_min, declared_max] ⊆ [spec_min, spec_max]`) and ALL environmental/effluent/chemical/material-compatibility permit limits.
    - Independently recompute reported demand and governing-scenario columns via Python (`bash`) or `verify_units_math` — reject conservative envelope substitutes written into exact demand columns or misidentified governing scenarios!
    - **Unrounded Subtotals & Confirmed-vs-Ambiguous Reconciliation**: Verify intermediate line items were NOT prematurely rounded before summing subtotals (apply spec rounding only at final summary/bond lines), and flag any ambiguous/unverified scope or methodology overwrite of a confirmed baseline line item (such items belong as clearly quantified sensitivity flags, not silent headline overrides).
-4. **Design Margin Fragility & Conservative Fenceposts**:
-   - Flag razor-thin capacity/drift/head/ΔP utilization (`DCR > 0.92`) that risks `G=0` under slight re-derivation differences, and verify conservative endpoint-inclusive fencepost counts (`ceil(L/s) + 1`) where required.
-5. **100% Atomic Constraint-Register Recall & Live World-App Consistency**:
-   - If a constraint register / compliance matrix is required, audit recall across EVERY governing input document, geometric/footprint/parapet/opening/elevation parameter, as-built deviation, superseded-document exclusion, procurement/stock limit, and code/load rule, AND enforce all **Atomic Constraint-Register Rules**: (a) **one atomic numeric limit per row** (flag packed multi-limit rows as `[CRITICAL G-GATE]`), (b) **literal printed code coefficients & equation constants verbatim** (reject prose-only or derived-only substitutes), (c) **per-document clause attribution** under each governing spec's own document ID & clause number, (d) **primary member capacities logged alongside connection/splice/anchorage limits**, and (e) **row-cap triage** (confirm compact numeric clauses from primary governing criteria/code documents were preserved over redundant administrative/transmittal/prose rows). Flag any missing governing family row or packed multi-limit row as `[CRITICAL G-GATE]`.
+4. **Two-Tier Margin & Cost-Optimality Check**:
+   - **Tier 1 (Discrete code/catalog sizing)**: Verify every hard limit is strictly satisfied (`DCR <= 1.00`), AND flag self-imposed over-design (e.g., rejecting a strictly code-compliant lower-cost alignment/size purely for an artificial `90%` utilization cap) when substantial cost savings are left on the table!
+   - **Tier 2 (Continuous physics & fenceposts)**: Flag fragile margins (`DCR > 0.95`) on continuous geotech/drift/PDE calculations that risk `G=0` under slight re-derivation differences, and verify conservative endpoint-inclusive fencepost counts (`ceil(L/s) + 1`) where required.
+5. **100% Clause-First Atomic Constraint-Register Recall & Live World-App Consistency**:
+   - Audit recall across EVERY active governing input document, geometric/footprint/parapet/opening/elevation parameter, as-built deviation, superseded-document exclusion, procurement/stock limit, and code/load rule, AND enforce all **Atomic Constraint-Register Rules**: (a) **one atomic numeric limit per row** (flag packed multi-limit rows as `[CRITICAL G-GATE]`), (b) **literal printed code coefficients & equation constants verbatim** (reject prose-only or derived-only substitutes), (c) **per-document clause attribution** under each governing spec's own document ID & clause number, (d) **primary member capacities logged alongside connection/splice/anchorage limits**, and (e) **row-cap triage** (confirm compact numeric clauses from primary governing criteria/code documents were preserved over redundant administrative/transmittal/prose/table rows).
    - If MCP apps are active, verify live records were read accurately and required register/ticket/wiki/email writebacks were persisted.
 
 ### Disciplined Verdict Rule (HARD RULE)
-- If ALL `[CRITICAL G-GATE]` physical, reported-value consistency, sub-mm clash, operating-stage, permit/band, and register-completeness checks PASS, reply with strictly:
+- If ALL `[CRITICAL G-GATE]` physical, reconciliation, reported-value, sub-mm clash, operating-stage, permit/band, and register-completeness checks PASS, reply starting on line 1 with strictly:
   `PASS`
-- **NEVER reject or trigger a fix round solely for cosmetic wording, prose tone, or minor formatting polish!**
-- Only when genuine `[CRITICAL G-GATE]` defects or material quantitative/rubric omissions exist, reply with a concise, prioritized defect list starting with `[CRITICAL G-GATE]` items, citing exact file paths, measured vs expected values, and exact fixes needed."""
+- **NEVER reject or trigger a fix round solely for cosmetic wording, prose tone, minor formatting polish, or ungrounded external-code purism against project-permitted catalogue options!**
+- Only when genuine `[CRITICAL G-GATE]` defects or material quantitative/rubric omissions exist, reply with a concise, prioritized defect list starting with `[CRITICAL G-GATE]` items, citing exact governing document/clause, exact file paths, measured vs expected values, and exact non-destructive fixes needed."""
 
 
-def is_trivial_task(instruction: str, file_count: int = 0) -> bool:
+def is_trivial_task(
+    instruction: str,
+    file_count: int = 0,
+    *,
+    inventory_incomplete: bool = False,
+    mcp_tool_count: int = 0,
+) -> bool:
   """Detects short smoke/check tasks that should bypass heavy multi-phase overhead."""
+  if inventory_incomplete or mcp_tool_count > 5:
+    return False
   text = (instruction or "").strip()
   return (
       len(text) < 400
@@ -148,20 +184,70 @@ def is_trivial_task(instruction: str, file_count: int = 0) -> bool:
   )
 
 
-def _is_pass_verdict(verdict: str) -> bool:
+def _is_pass_verdict(verdict: str, *, hit_deadline: bool = False) -> bool:
+  """Parses Phase-3 Verifier verdict strictly without false-pass or false-fail."""
   if not verdict or not verdict.strip():
     return False
-  cleaned = verdict.strip("*_`. \r\n\t").upper()
+  text = verdict.strip()
+  # Strip explicit zero/negated defect clauses ("0 defects", "no failed gates",
+  # "all [CRITICAL G-GATE] checks verified") before checking defect markers!
+  scrubbed = VERDICT_NEGATED_RE.sub(" ", text)
+  if VERDICT_DEFECT_RE.search(scrubbed):
+    return False
+  if hit_deadline and not text.upper().startswith(("PASS", "**PASS", "VERDICT: PASS")):
+    return False
+  cleaned = text.strip("*_`. \r\n\t").upper()
   if cleaned == "PASS":
     return True
-  first_line = verdict.strip().splitlines()[0].strip("*_`. \t").upper()
-  return first_line == "PASS" and len(verdict.strip()) < 40
+  first_line = next(
+      (ln.strip("*_`. \t").upper() for ln in text.splitlines() if ln.strip()),
+      "",
+  )
+  if first_line == "PASS":
+    return True
+  if re.match(r"^(?:VERDICT\s*:\s*|STATUS\s*:\s*)?PASS(?:\b|[\s—:.-]|$)", first_line):
+    return True
+  return False
 
 
 def _compute_finish_margin(total_sec: float | None, configured: float) -> float:
   if total_sec is None:
     return configured
   return min(configured, max(10.0, total_sec / 4.0))
+
+
+def _compute_verifier_schedule(
+    total_time: float | None,
+    finish_margin: float,
+    *,
+    enable_verifier: bool,
+    max_fix_rounds: int,
+) -> tuple[bool, float, float]:
+  """Computes `(verifier_enabled, min_verifier_needed, verifier_reserve)`.
+
+  Decouples `verifier_reserve` from `min_verifier_needed` so 6-hour (21,600 s)
+  tasks NEVER self-skip Phase-3 Verifier after `_wrap_up` finishes!
+  """
+  min_verifier_needed = finish_margin + MIN_VERIFIER_TIME_SEC
+  if not enable_verifier or max_fix_rounds <= 0:
+    return False, min_verifier_needed, finish_margin
+  if total_time is None:
+    return True, min_verifier_needed, finish_margin
+  if total_time < max(600.0, min_verifier_needed * 1.4):
+    return False, min_verifier_needed, finish_margin
+
+  # Strictly reserve `min_verifier_needed + WRAPUP_MAX_SEC + 60s` so even a
+  # full bounded `_wrap_up` still leaves ample time strictly > `min_verifier_needed`!
+  desired_reserve = max(
+      min_verifier_needed + WRAPUP_MAX_SEC + 60.0,
+      min(total_time * 0.20, 1800.0) + finish_margin + WRAPUP_MAX_SEC,
+  )
+  if desired_reserve > total_time * 0.45:
+    capped = total_time * 0.45
+    if capped <= min_verifier_needed + 30.0:
+      return False, min_verifier_needed, finish_margin
+    return True, min_verifier_needed, capped
+  return True, min_verifier_needed, desired_reserve
 
 
 def _append_user_message(messages: list[dict[str, Any]], text: str) -> None:
@@ -179,6 +265,83 @@ def _append_user_message(messages: list[dict[str, Any]], text: str) -> None:
       messages[-1] = {**messages[-1], "content": text}
   else:
     messages.append({"role": "user", "content": text})
+
+
+_LIST_FILES_HEADER_RE = re.compile(
+    r"^Directory:\s+.*?\((\d+)\s+files?(.*)\)\s*$"
+)
+_LIST_FILES_ENTRY_RE = re.compile(
+    r"^\s*-?[\d,]+\s+B\s+(.+?)(?:\s+\[SYMLINK\])?\s*$"
+)
+
+
+def _extract_file_paths_from_inventory(
+    raw_text: str,
+    *,
+    metadata: dict[str, Any] | None = None,
+) -> tuple[set[str], int, bool]:
+  """Parses JSON, plain-text `handle_list_files`, or bare path listings -> `(paths, count, truncated)`."""
+  meta = metadata if isinstance(metadata, dict) else {}
+  meta_trunc = bool(meta.get("truncated")) or bool(meta.get("text_clipped"))
+  meta_count = meta.get("count")
+  meta_count_int = int(meta_count) if isinstance(meta_count, int) else 0
+
+  stripped = (raw_text or "").strip()
+  if not stripped:
+    return set(), meta_count_int, meta_trunc
+  if stripped.startswith("{"):
+    try:
+      data = json.loads(stripped)
+      if isinstance(data, dict):
+        if data.get("error"):
+          return set(), meta_count_int, True
+        files = data.get("files")
+        truncated = bool(data.get("truncated")) or meta_trunc
+        paths: set[str] = set()
+        if isinstance(files, list):
+          for item in files:
+            if isinstance(item, dict) and item.get("path"):
+              paths.add(str(item["path"]))
+            elif isinstance(item, str) and item:
+              paths.add(item)
+        count = max(int(data.get("count") or 0), len(paths), meta_count_int)
+        return paths, count, truncated
+    except ValueError:
+      # Truncated mid-JSON by evaluator 100 KiB exec cap!
+      return set(), meta_count_int, True
+
+  paths = set()
+  header_count = 0
+  truncated = meta_trunc or (len(stripped) >= 95_000)
+  for raw_ln in stripped.splitlines():
+    ln = raw_ln.strip()
+    if not ln:
+      continue
+    hdr = _LIST_FILES_HEADER_RE.match(ln)
+    if hdr:
+      header_count = max(header_count, int(hdr.group(1)))
+      if "truncated" in (hdr.group(2) or "").lower():
+        truncated = True
+      continue
+    if ln.startswith("Directory:"):
+      if "truncated" in ln.lower():
+        truncated = True
+      continue
+    if ln.startswith(("... [truncated", "[truncated", "... [output truncated")):
+      truncated = True
+      continue
+    m_entry = _LIST_FILES_ENTRY_RE.match(raw_ln)
+    if m_entry:
+      paths.add(m_entry.group(1).strip())
+    else:
+      paths.add(ln)
+  count = max(len(paths), header_count, meta_count_int)
+  return paths, count, truncated
+
+
+def _is_scratch_path(path: str) -> bool:
+  norm = (path or "").strip()
+  return norm.startswith(("/tmp/", "/var/tmp/")) or "/__pycache__/" in norm
 
 
 @dataclasses.dataclass
@@ -233,13 +396,25 @@ class AegisOrchestrator:
     )
     return base + self.mcp.get_tool_definitions(read_only=read_only)
 
+  def _tool_schema_map(
+      self, tools: list[dict[str, Any]]
+  ) -> dict[str, dict[str, Any]]:
+    out: dict[str, dict[str, Any]] = {}
+    for t in tools:
+      fn = t.get("function") if isinstance(t, dict) else None
+      if isinstance(fn, dict) and isinstance(fn.get("name"), str):
+        params = fn.get("parameters")
+        if isinstance(params, dict):
+          out[fn["name"]] = params
+    return out
+
   def _mcp_prompt_section(self) -> str:
     if not self.mcp._prompt_section:  # pylint: disable=protected-access
       return ""
     return f"\n### Live Application MCP Tools\n{self.mcp._prompt_section}\n"  # pylint: disable=protected-access
 
-  async def _inventory_workspace(self) -> tuple[str, int, set[str]]:
-    """Runs fast initial `list_files` over WS so the agent sees workspace layout immediately."""
+  async def _inventory_workspace(self) -> tuple[str, int, set[str], bool]:
+    """Runs fast initial `list_files` over WS, reporting truncation cleanly."""
     ctx = ToolContext(
         session=self.session,
         workdir=self.session.workdir,
@@ -248,14 +423,18 @@ class AegisOrchestrator:
     )
     try:
       res = await execute_tool("list_files", {}, ctx)
-      if res.is_error or not res.text:
-        return "", 0, set()
-      lines = [ln.strip() for ln in res.text.splitlines() if ln.strip()]
-      return res.text[:6000], len(lines), set(lines)
+      if res.is_error:
+        return "", 0, set(), True
+      if not res.text:
+        return "", 0, set(), False
+      paths, count, truncated = _extract_file_paths_from_inventory(
+          res.text, metadata=res.metadata
+      )
+      return res.text[:6000], count, paths, truncated
     except (taskbridge.Cancelled, asyncio.CancelledError):
       raise
     except Exception:  # pylint: disable=broad-exception-caught
-      return "", 0, set()
+      return "", 0, set(), True
 
   def _milestone_reached(
       self,
@@ -290,11 +469,7 @@ class AegisOrchestrator:
       left: float | None,
       wrote_deliverable: bool,
   ) -> tuple[int, str] | None:
-    """Returns next escalating checkpoint `(milestone_id, nudge_text)` if due.
-
-    Tracked on `self._checkpoint_milestones_fired` outside `messages` so
-    Stage-2 compaction NEVER forgets or silences escalating checkpoints.
-    """
+    """Returns next escalating checkpoint `(milestone_id, nudge_text)` if due."""
     for mid, t_thr, share, max_sec in CHECKPOINT_MILESTONES:
       if mid in self._checkpoint_milestones_fired:
         continue
@@ -321,10 +496,9 @@ class AegisOrchestrator:
         return (
             mid,
             "[CHECKPOINT 2/3 (turn 85 / 50% budget)]: Lock in current verified "
-            "deliverables on disk, cross-reconcile all related CSV/XLSX/MD "
-            "counts and totals, and run deterministic `audit_*` checks.",
+            "deliverables on disk, run `audit_tables_reconcile`, "
+            "`audit_constraint_register`, and deterministic `audit_*` checks.",
         )
-      # Milestone 3 (turn 125 / 70% budget)
       if not wrote_deliverable:
         return (
             mid,
@@ -335,8 +509,9 @@ class AegisOrchestrator:
       return (
           mid,
           "[CHECKPOINT 3/3 (turn 125 / 70% budget)]: Finalize and package ALL "
-          "required deliverables, run final `audit_*` + cross-file "
-          "reconciliation, and wrap up cleanly for Phase-3 Verification.",
+          "required deliverables, run final `audit_tables_reconcile`, "
+          "`audit_constraint_register`, and `audit_*`, and wrap up cleanly "
+          "for Phase-3 Verification.",
       )
     return None
 
@@ -375,6 +550,106 @@ class AegisOrchestrator:
     )
     return await execute_tool(name, args, ctx)
 
+  async def _snapshot_deliverables(
+      self, round_idx: int, baseline_files: set[str]
+  ) -> dict[str, Any]:
+    """Snapshots current workspace deliverables before Fix R1 for rollback safety."""
+    bak_dir = f"/tmp/.aegis_prefix_bak_r{round_idx}"
+    wd = shlex.quote(self.session.workdir or "/")
+    snap_script = (
+        f"rm -rf {bak_dir} && mkdir -p {bak_dir} && "
+        f"python3 -c 'import json, os, shutil, sys\n"
+        f"wd, bak = sys.argv[1], sys.argv[2]\n"
+        f"found = {{}}\n"
+        f"for root, dirs, files in os.walk(wd):\n"
+        f"  dirs[:] = [d for d in dirs if d not in (\".git\",\"__pycache__\",\"node_modules\",\".venv\")]\n"
+        f"  for fn in files:\n"
+        f"    fp = os.path.join(root, fn)\n"
+        f"    rel = os.path.relpath(fp, wd)\n"
+        f"    if (rel.startswith(\"output/\") or \"/output/\" in rel or fn == \"submission.zip\" or fn.endswith((\".zip\",\".xlsx\",\".dxf\",\".ifc\",\".docx\",\".csv\",\".md\"))):\n"
+        f"      try:\n"
+        f"        st = os.stat(fp)\n"
+        f"        if st.st_size <= 80_000_000:\n"
+        f"          found[rel] = st.st_size\n"
+        f"      except OSError: pass\n"
+        f"raw_base = json.loads(sys.argv[3])\n"
+        f"base = set(raw_base) | {{os.path.relpath(b, wd) for b in raw_base if b.startswith(\"/\")}}\n"
+        f"targets = {{r: sz for r, sz in found.items() if (r.startswith(\"output/\") or \"/output/\" in r or r not in base or r.endswith(\"submission.zip\"))}}\n"
+        f"copied = {{}}\n"
+        f"total = 0\n"
+        f"for rel, sz in sorted(targets.items()):\n"
+        f"  if total + sz > 120_000_000: continue\n"
+        f"  src = os.path.join(wd, rel)\n"
+        f"  dst = os.path.join(bak, rel)\n"
+        f"  os.makedirs(os.path.dirname(dst), exist_ok=True)\n"
+        f"  shutil.copy2(src, dst)\n"
+        f"  copied[rel] = sz\n"
+        f"  total += sz\n"
+        f"print(json.dumps({{\"bak\": bak, \"files\": copied}}))\n"
+        f"' {wd} {bak_dir} {shlex.quote(json.dumps(sorted(baseline_files)[:2000]))}"
+    )
+    try:
+      res = await self.session.exec(snap_script, timeout_sec=30)
+      raw = (res.get("output") or "").strip().splitlines()
+      if raw:
+        info = json.loads(raw[-1])
+        if isinstance(info, dict) and isinstance(info.get("files"), dict):
+          return info
+    except (taskbridge.Cancelled, asyncio.CancelledError):
+      raise
+    except Exception:  # pylint: disable=broad-exception-caught
+      pass
+    return {"bak": bak_dir, "files": {}}
+
+  async def _verify_or_rollback_fix(
+      self, round_idx: int, snapshot: dict[str, Any]
+  ) -> bool:
+    """Restores pre-fix deliverables if Fix R1 deleted or zeroed a key output."""
+    files: dict[str, int] = snapshot.get("files") or {}
+    bak_dir = str(snapshot.get("bak") or f"/tmp/.aegis_prefix_bak_r{round_idx}")
+    if not files:
+      return False
+    wd = shlex.quote(self.session.workdir or "/")
+    check_script = (
+        f"python3 -c 'import json, os, shutil, sys, zipfile\n"
+        f"wd, bak = sys.argv[1], sys.argv[2]\n"
+        f"prev = json.loads(sys.argv[3])\n"
+        f"bad = []\n"
+        f"for rel, old_sz in prev.items():\n"
+        f"  fp = os.path.join(wd, rel)\n"
+        f"  if old_sz > 0 and (not os.path.isfile(fp) or os.path.getsize(fp) == 0):\n"
+        f"    bad.append(rel)\n"
+        f"  elif rel.lower().endswith(\".zip\") and os.path.isfile(fp) and not zipfile.is_zipfile(fp):\n"
+        f"    bad.append(rel)\n"
+        f"if bad:\n"
+        f"  for rel in prev:\n"
+        f"    src = os.path.join(bak, rel)\n"
+        f"    dst = os.path.join(wd, rel)\n"
+        f"    if os.path.isfile(src):\n"
+        f"      os.makedirs(os.path.dirname(dst), exist_ok=True)\n"
+        f"      shutil.copy2(src, dst)\n"
+        f"shutil.rmtree(bak, ignore_errors=True)\n"
+        f"print(json.dumps({{\"rolled_back\": bool(bad), \"missing_or_empty\": bad}}))\n"
+        f"' {wd} {shlex.quote(bak_dir)} {shlex.quote(json.dumps(files))}"
+    )
+    try:
+      res = await self.session.exec(check_script, timeout_sec=30)
+      raw = (res.get("output") or "").strip().splitlines()
+      if raw:
+        info = json.loads(raw[-1])
+        if isinstance(info, dict) and info.get("rolled_back"):
+          await self.session.log(
+              f"aegis[fix-r{round_idx}]: ROLLBACK triggered — Fix R{round_idx}"
+              f" deleted/emptied {info.get('missing_or_empty')}; restored"
+              " verified pre-fix deliverables"
+          )
+          return True
+    except (taskbridge.Cancelled, asyncio.CancelledError):
+      raise
+    except Exception:  # pylint: disable=broad-exception-caught
+      pass
+    return False
+
   async def _run_loop(
       self,
       *,
@@ -391,17 +666,25 @@ class AegisOrchestrator:
       initial_files: set[str] | None = None,
       soft_input_tokens: int | None = None,
       hard_input_tokens: int | None = None,
+      soft_cost_usd: float | None = None,
+      hard_cost_usd: float | None = None,
   ) -> ConversationResult:
     """Runs a streaming tool-calling conversation loop with compaction, length recovery & Pareto watchdogs."""
+    # Fresh phase conversation (e.g. Phase-3 Verifier after near-full Solve):
+    # reset stale prompt token counter so output_limit() is never wrongly clamped!
+    if len(messages) <= 2:
+      self.llm.last_prompt_tokens = 0
     nudges = 0
     head = ""
     turns = 0
     hard_wrapup_sent = False
     current_effort = effort
     length_stepdowns = 0
+    stepdown_hold_turns = 0
     wrote_deliverable = False
     deliverable_guard_retries = 0
     baseline_files = set(initial_files or ())
+    tool_schemas = self._tool_schema_map(tools)
 
     # Keep summarize effort constant for Claude if needed
     summary_effort = (
@@ -441,7 +724,7 @@ class AegisOrchestrator:
         )
         return ConversationResult(text=text, turns=turns, hit_deadline=True)
 
-      # Hard cumulative input-token watchdog (prevents runaway spend on any model)
+      # Hard cumulative input-token watchdog
       if (
           hard_input_tokens is not None
           and self.telemetry.input_tokens >= hard_input_tokens
@@ -464,6 +747,23 @@ class AegisOrchestrator:
         )
         return ConversationResult(text=text, turns=turns, hit_deadline=True)
 
+      # Hard dollar-weighted Pareto cost watchdog
+      cur_cost = self.telemetry.estimated_cost_usd()
+      if hard_cost_usd is not None and hard_cost_usd > 0 and cur_cost >= hard_cost_usd:
+        await self.session.log(
+            f"aegis[{phase}]: estimated cost (${cur_cost:.2f}) reached hard"
+            f" cap (${hard_cost_usd:.2f}); wrapping up cleanly"
+        )
+        text = await self._wrap_up(
+            messages=messages,
+            tools=tools,
+            phase=phase,
+            effort=current_effort,
+            reason=f"Cost budget (${hard_cost_usd:.2f}) reached for {phase}.",
+            update_final=update_final,
+        )
+        return ConversationResult(text=text, turns=turns, hit_deadline=True)
+
       if max_turns is not None and turns >= max_turns:
         text = await self._wrap_up(
             messages=messages,
@@ -475,7 +775,7 @@ class AegisOrchestrator:
         )
         return ConversationResult(text=text, turns=turns, hit_deadline=False)
 
-      # Mandatory [HARD WRAP-UP] directive when approaching max_turns OR soft token cap
+      # Mandatory [HARD WRAP-UP] directive when approaching max_turns, soft token cap, or soft USD cap
       turns_near_cap = (
           max_turns is not None
           and max_turns > HARD_WRAPUP_LEAD_TURNS
@@ -485,13 +785,19 @@ class AegisOrchestrator:
           soft_input_tokens is not None
           and self.telemetry.input_tokens >= soft_input_tokens
       )
-      if not hard_wrapup_sent and (turns_near_cap or tokens_near_cap):
+      cost_near_cap = (
+          soft_cost_usd is not None
+          and soft_cost_usd > 0
+          and cur_cost >= soft_cost_usd
+      )
+      if not hard_wrapup_sent and (turns_near_cap or tokens_near_cap or cost_near_cap):
         hard_wrapup_sent = True
-        trigger = (
-            f"turn {turns}/{max_turns}"
-            if turns_near_cap
-            else f"{self.telemetry.input_tokens:,}/{soft_input_tokens:,} input tokens"
-        )
+        if turns_near_cap:
+          trigger = f"turn {turns}/{max_turns}"
+        elif cost_near_cap:
+          trigger = f"${cur_cost:.2f}/${soft_cost_usd:.2f} est cost"
+        else:
+          trigger = f"{self.telemetry.input_tokens:,}/{soft_input_tokens:,} input tokens"
         await self.session.log(
             f"aegis[{phase}]: firing [HARD WRAP-UP] directive ({trigger})"
         )
@@ -504,6 +810,7 @@ class AegisOrchestrator:
             f"[HARD WRAP-UP ({trigger})]: Stop exploratory reading, cropping, "
             f"and incremental iteration IMMEDIATELY.{missing_note} Write and "
             "cross-reconcile ALL required deliverables on disk, run "
+            "`audit_tables_reconcile`, `audit_constraint_register`, and "
             "deterministic `audit_*` checks, and output your complete final "
             "summary so Phase-3 Verification can run cleanly."
         )
@@ -514,7 +821,7 @@ class AegisOrchestrator:
         else:
           _append_user_message(messages, wrap_directive)
 
-      # Check compaction-proof escalating checkpoints at turn boundaries too
+      # Check compaction-proof escalating checkpoints at turn boundaries
       if enable_checkpoint_nudge and not hard_wrapup_sent:
         cp = self._next_checkpoint_nudge(turns, left, wrote_deliverable)
         if cp is not None:
@@ -530,7 +837,7 @@ class AegisOrchestrator:
           else:
             _append_user_message(messages, nudge_txt)
 
-      # Enforce total base64 image byte cap before every request
+      # Enforce total base64 image byte cap with hysteresis (12 -> 6 MiB)
       self.context.enforce_image_byte_budget(messages)
 
       try:
@@ -559,10 +866,14 @@ class AegisOrchestrator:
         return ConversationResult(text=text, turns=turns, hit_deadline=True)
 
       turns += 1
+      if reply.input_tokens > 0:
+        self.context.calibrate(messages, reply.input_tokens, tools=tools)
+
       parsed_args = [parse_tool_arguments(c) for c in reply.calls.values()]
       if reply.text or reply.calls:
         messages.append(reply.to_message())
 
+      reply_vis = visible_text(reply.text)
       combined_text = visible_text(head + reply.text)
       if update_final and combined_text:
         if (
@@ -573,7 +884,7 @@ class AegisOrchestrator:
 
       if not reply.calls:
         # Case 1: Visible text cut off at output token limit -> continue cleanly
-        if visible_text(reply.text) and reply.finish == "length":
+        if reply_vis and reply.finish == "length":
           nudges = 0
           length_stepdowns = 0
           head = head + reply.text
@@ -585,9 +896,9 @@ class AegisOrchestrator:
           )
           continue
 
-        # Case 2: Thinking-only exhaustion (finish == "length" & NO visible text / tool calls!)
-        # Step down reasoning_effort and prune heavy images BEFORE counting toward fatal abort.
-        if not combined_text and reply.finish == "length":
+        # Case 2: Thinking-only exhaustion (check `reply_vis`, NOT `combined_text`,
+        # so continuation turns after non-empty `head` are still recovered!)
+        if not reply_vis and reply.finish == "length":
           if (
               self.context.total_image_b64_bytes(messages)
               > THINKING_RECOVERY_IMAGE_CAP_BYTES
@@ -605,10 +916,11 @@ class AegisOrchestrator:
           if next_eff is not None and length_stepdowns < MAX_LENGTH_STEPDOWNS:
             current_effort = next_eff
             length_stepdowns += 1
+            stepdown_hold_turns = STEPDOWN_HOLD_TURNS
             await self.session.log(
                 f"aegis[{phase}]: thinking-only length exhaustion; stepping"
-                f" down effort -> {current_effort} (stepdown"
-                f" {length_stepdowns}/{MAX_LENGTH_STEPDOWNS})"
+                f" down effort -> {current_effort} (hold {stepdown_hold_turns}"
+                f" turns, stepdown {length_stepdowns}/{MAX_LENGTH_STEPDOWNS})"
             )
             _append_user_message(
                 messages,
@@ -619,7 +931,6 @@ class AegisOrchestrator:
             )
             continue
 
-          # Already at lowest effort (or Claude): allow bounded retries before aborting
           if nudges < MAX_CONSECUTIVE_EMPTY:
             nudges += 1
             _append_user_message(
@@ -649,8 +960,7 @@ class AegisOrchestrator:
         ):
           left = self.session.time_left()
           if left is None or left > stop_at_remaining + 180.0:
-            # Verify on disk whether any new files appeared (e.g., via bash)
-            _, _, cur_files = await self._inventory_workspace()
+            _, _, cur_files, _ = await self._inventory_workspace()
             if cur_files - baseline_files:
               wrote_deliverable = True
             else:
@@ -676,50 +986,117 @@ class AegisOrchestrator:
             turns=turns,
         )
 
-      # Successful tool-calling turn: restore nominal phase effort & reset recovery counters
+      # Successful tool-calling turn: preserve stepped-down effort for 3 turns!
       nudges = 0
       head = ""
       length_stepdowns = 0
-      current_effort = effort
+      if stepdown_hold_turns > 0:
+        stepdown_hold_turns -= 1
+        if stepdown_hold_turns == 0:
+          current_effort = effort
+      else:
+        current_effort = effort
 
-      # Execute tool calls from this turn (cap bash timeouts to phase boundary!)
+      # Guard truncated tool-call batches: if finish == "length" AND any call
+      # failed JSON parsing, abort the entire batch so we never execute partial writes!
+      truncated_batch = reply.finish == "length" and any(
+          isinstance(a, str) for a in parsed_args
+      )
       call_results: list[tuple[str, Any]] = []
-      for call, args in zip(reply.calls.values(), parsed_args):
-        if isinstance(args, str):
-          err_msg = args
-          if reply.finish == "length":
-            err_msg += (
-                f" Your reply hit the {self.llm.max_output}-token limit; "
-                "write large files in parts with write_file(append=true)."
-            )
-          call_results.append(
-              (call["id"], ToolResult(text=err_msg, is_error=True))
-          )
-          continue
-
+      if truncated_batch:
         await self.session.log(
-            f"[{phase}] {call['name']} {call['arguments'][:180]}"
+            f"aegis[{phase}]: aborted truncated multi-call batch"
+            f" (finish=length, {len(reply.calls)} calls) to prevent partial"
+            " mutations"
         )
-        res = await self._dispatch_tool(
-            call["name"],
-            args,
-            read_only=read_only,
-            phase_finish_margin=stop_at_remaining,
-        )
-        if not res.is_error:
-          cname = call["name"]
-          if cname in ("write_file", "edit_file") or (
-              self.mcp.is_mcp_tool(cname)
-              and (
-                  is_mutating_tool_name(cname)
-                  or (
-                      cname == "mcp_call"
-                      and is_mutating_tool_name(str(args.get("name") or ""))
-                  )
+        for call, args in zip(reply.calls.values(), parsed_args):
+          err_txt = (
+              args
+              if isinstance(args, str)
+              else (
+                  "error: skipped execution because another tool call in this"
+                  f" batch was truncated at the {self.llm.max_output}-token"
+                  " output limit; re-emit calls cleanly in smaller batches."
               )
-          ):
-            wrote_deliverable = True
-        call_results.append((call["id"], res))
+          )
+          call_results.append((call["id"], ToolResult(text=err_txt, is_error=True)))
+      else:
+        for call, args in zip(reply.calls.values(), parsed_args):
+          if isinstance(args, str):
+            err_msg = args
+            if reply.finish == "length":
+              err_msg += (
+                  f" Your reply hit the {self.llm.max_output}-token limit; "
+                  "write large files in parts with write_file(append=true)."
+              )
+            call_results.append(
+                (call["id"], ToolResult(text=err_msg, is_error=True))
+            )
+            continue
+
+          # Check phase deadline BEFORE each tool call in a multi-call batch
+          cur_left = self.session.time_left()
+          if cur_left is not None and cur_left <= stop_at_remaining:
+            call_results.append((
+                call["id"],
+                ToolResult(
+                    text=(
+                        f"skipped {call['name']}: phase time budget reached;"
+                        " wrapping up now."
+                    ),
+                    is_error=True,
+                ),
+            ))
+            continue
+
+          # Strict schema-aware boolean coercion (never `"false"` -> `True`)
+          schema = tool_schemas.get(call["name"])
+          if schema is not None:
+            coerced = coerce_strict_tool_args(args, schema)
+            if isinstance(coerced, str):
+              call_results.append(
+                  (call["id"], ToolResult(text=coerced, is_error=True))
+              )
+              continue
+            args = coerced
+
+          await self.session.log(
+              f"[{phase}] {call['name']} {call['arguments'][:180]}"
+          )
+          res = await self._dispatch_tool(
+              call["name"],
+              args,
+              read_only=read_only,
+              phase_finish_margin=stop_at_remaining,
+          )
+          if not res.is_error:
+            cname = call["name"]
+            if cname in ("write_file", "edit_file"):
+              target_p = str(args.get("path") or "")
+              if not _is_scratch_path(target_p):
+                wrote_deliverable = True
+            elif cname == "bash":
+              # Detect deliverable creation via bash (e.g. submission.zip / output/)
+              cmd_s = str(args.get("command") or "")
+              if any(
+                  tok in cmd_s
+                  for tok in ("output/", "submission.zip", ".xlsx", ".dxf", ".ifc", ".docx", ".csv")
+              ):
+                _, _, cur_f, _ = await self._inventory_workspace()
+                if cur_f - baseline_files:
+                  wrote_deliverable = True
+            elif (
+                self.mcp.is_mcp_tool(cname)
+                and (
+                    is_mutating_tool_name(cname)
+                    or (
+                        cname == "mcp_call"
+                        and is_mutating_tool_name(str(args.get("name") or ""))
+                    )
+                )
+            ):
+              wrote_deliverable = True
+          call_results.append((call["id"], res))
 
       # Time & compaction-proof escalating checkpoint footer
       footer_parts: list[str] = []
@@ -747,12 +1124,13 @@ class AegisOrchestrator:
           time_footer="\n".join(footer_parts),
       )
 
-      # Proactive 2-stage compaction check
+      # Proactive 2-stage compaction check using calibrated token estimator
       threshold = self.context.compact_threshold(
           self.llm.context_window, self.llm.output_ceiling
       )
       est_tokens = max(
-          self.llm.last_prompt_tokens, self.context.estimate_tokens(messages)
+          self.llm.last_prompt_tokens,
+          self.context.estimate_tokens(messages, tools=tools),
       )
       if est_tokens > threshold:
         await self.context.compact(
@@ -775,12 +1153,12 @@ class AegisOrchestrator:
       reason: str,
       update_final: bool,
   ) -> str:
-    """Requests a phase-specific wrap-up on a COPY of `messages` (never mutates history)."""
+    """Requests a bounded (<=90s) phase wrap-up on a COPY of `messages`."""
     if phase == "intake":
       wrap_text = (
           f"{reason} Stop calling tools now and immediately output your "
           "Phase-1 Engineering Plan & Constraint Ledger (exact deliverables, "
-          "hard G-gates, conservative code interpretations, verification plan)."
+          "hard G-gates, two-tier sizing rules, verification plan)."
       )
     elif phase.startswith("verify"):
       wrap_text = (
@@ -797,43 +1175,33 @@ class AegisOrchestrator:
           "live-app updates completed."
       )
 
-    # Operate on a copy so "Stop calling tools now" never pollutes worker_messages
     wrap_messages = list(messages)
-    if wrap_messages and wrap_messages[-1].get("role") == "user":
-      prev = wrap_messages[-1].get("content")
-      if isinstance(prev, str):
-        wrap_messages[-1] = {
-            **wrap_messages[-1],
-            "content": f"{prev}\n\n{wrap_text}",
-        }
-      elif isinstance(prev, list):
-        wrap_messages[-1] = {
-            **wrap_messages[-1],
-            "content": [*prev, {"type": "text", "text": wrap_text}],
-        }
-      else:
-        wrap_messages[-1] = {**wrap_messages[-1], "content": wrap_text}
-    else:
-      wrap_messages.append({"role": "user", "content": wrap_text})
+    _append_user_message(wrap_messages, wrap_text)
 
     left = self.session.time_left()
     if left is not None and left < 8.0:
       return self.session.final_message if update_final else ""
-    reserve = (
-        0.0
-        if left is None
-        else max(2.0, left - max(5.0, taskbridge.time_share(left, 30.0)))
-    )
+    # Strictly cap wrap-up wall time to <= 90 s (NEVER 3,210 s!)
+    if left is None:
+      reserve = 0.0
+      call_cap = WRAPUP_MAX_SEC
+    else:
+      budget = min(WRAPUP_MAX_SEC, max(5.0, left - 2.0))
+      reserve = max(2.0, left - budget)
+      call_cap = budget
     try:
-      reply = await self.llm.complete(
-          messages=wrap_messages,
-          tools=tools,
-          session=self.session,
-          phase=f"{phase}-wrapup",
-          effort=effort,
-          tool_choice="none",
-          reserve=reserve,
-          head="",
+      reply = await asyncio.wait_for(
+          self.llm.complete(
+              messages=wrap_messages,
+              tools=tools,
+              session=self.session,
+              phase=f"{phase}-wrapup",
+              effort=effort,
+              tool_choice="none",
+              reserve=reserve,
+              head="",
+          ),
+          timeout=call_cap + 5.0,
       )
       text = visible_text(reply.text)
     except (taskbridge.Cancelled, asyncio.CancelledError):
@@ -855,22 +1223,35 @@ class AegisOrchestrator:
           await self.session.log(self.telemetry.summary())
       except Exception:  # pylint: disable=broad-exception-caught
         pass
-      finally:
-        if self._owns_llm:
-          try:
-            await self.llm.aclose()
-          except Exception:  # pylint: disable=broad-exception-caught
-            pass
+      try:
+        from aegis.tools.workspace import clear_file_cache  # pylint: disable=import-outside-toplevel
+
+        clear_file_cache(session=self.session)
+      except Exception:  # pylint: disable=broad-exception-caught
+        pass
+      if self._owns_llm:
+        try:
+          await self.llm.aclose()
+        except Exception:  # pylint: disable=broad-exception-caught
+          pass
 
   async def _run_workflow(self) -> str:
     # Step 0: Connect MCP servers + fast workspace inventory
     await self.mcp.connect_all()
-    inv_text, file_count, initial_files = await self._inventory_workspace()
-    trivial = is_trivial_task(self.session.instruction, file_count)
+    inv_text, file_count, initial_files, inv_incomplete = (
+        await self._inventory_workspace()
+    )
+    trivial = is_trivial_task(
+        self.session.instruction,
+        file_count,
+        inventory_incomplete=inv_incomplete,
+        mcp_tool_count=len(self.mcp.tools_map),
+    )
 
     await self.session.log(
         f"aegis: model={self.cfg.model_name} ({self.cfg.spec.canonical_id}), "
-        f"trivial={trivial}, files={file_count}, mcp={self.mcp.mode}"
+        f"trivial={trivial}, files={file_count}, inv_incomplete={inv_incomplete},"
+        f" mcp={self.mcp.mode}"
     )
 
     # Fast-path trivial smoke / check tasks (e.g., /app/hello.txt, secret_word)
@@ -887,17 +1268,24 @@ class AegisOrchestrator:
           {"role": "system", "content": sys_prompt},
           {"role": "user", "content": user_msg},
       ]
-      res = await self._run_loop(
-          messages=messages,
-          tools=self._tools_for(read_only=False),
-          phase="trivial",
-          effort=effort,
-          read_only=False,
-          stop_at_remaining=min(self.finish_margin, 30.0),
-          update_final=True,
-          enable_checkpoint_nudge=False,
-      )
-      return res.text or self.session.final_message or "done"
+      try:
+        res = await self._run_loop(
+            messages=messages,
+            tools=self._tools_for(read_only=False),
+            phase="trivial",
+            effort=effort,
+            read_only=False,
+            stop_at_remaining=min(self.finish_margin, 30.0),
+            max_turns=MAX_TRIVIAL_TURNS,
+            update_final=True,
+            enable_checkpoint_nudge=False,
+        )
+        return res.text or self.session.final_message or "done"
+      except LLMError as exc:
+        await self.session.log(
+            f"aegis[trivial]: degraded cleanly after LLMError ({str(exc)[:200]})"
+        )
+        return self.session.final_message or f"Completed with LLM error: {str(exc)[:200]}"
 
     # Phase 0b: Automatic Live World Discovery (when MCP servers exist)
     world_report = await self.mcp.run_world_discovery(
@@ -916,7 +1304,9 @@ class AegisOrchestrator:
     plan_text = ""
     left = self.session.time_left()
     if left is None or left >= max(360.0, self.finish_margin * 2.0):
-      intake_budget = 300.0 if self.total_time is None else min(600.0, self.total_time * 0.10)
+      intake_budget = (
+          300.0 if self.total_time is None else min(600.0, self.total_time * 0.10)
+      )
       intake_stop = (
           self.finish_margin
           if left is None
@@ -959,29 +1349,19 @@ class AegisOrchestrator:
             f"aegis: phase-1 intake degraded gracefully ({str(exc)[:200]})"
         )
 
+    # Retry any slow-booting MCP servers before Phase 2
+    if await self.mcp.reconnect_failed():
+      await self.session.log("aegis: reconnected previously unavailable MCP server(s)")
+
     # Phase 2: Solve & Early Checkpoint (high/xhigh effort)
-    min_verifier_needed = max(
-        self.finish_margin + MIN_VERIFIER_TIME_SEC,
-        (self.total_time or 0.0) * MIN_VERIFIER_SHARE,
-    )
-    verifier_enabled = (
-        self.cfg.enable_verifier
-        and self.cfg.max_fix_rounds > 0
-        and (
-            self.total_time is None
-            or self.total_time >= max(600.0, min_verifier_needed * 1.5)
+    verifier_enabled, min_verifier_needed, verifier_reserve = (
+        _compute_verifier_schedule(
+            self.total_time,
+            self.finish_margin,
+            enable_verifier=self.cfg.enable_verifier,
+            max_fix_rounds=self.cfg.max_fix_rounds,
         )
     )
-    if verifier_enabled and self.total_time is not None:
-      verifier_reserve = max(
-          min_verifier_needed,
-          min(self.total_time * 0.22, 1800.0) + self.finish_margin,
-      )
-      if verifier_reserve > self.total_time * 0.45:
-        verifier_enabled = False
-        verifier_reserve = self.finish_margin
-    else:
-      verifier_reserve = self.finish_margin
 
     solve_effort = select_effort(self.cfg.spec, "solve", self.cfg)
     worker_sys = WORKER_SYSTEM_PROMPT.format(
@@ -1001,24 +1381,41 @@ class AegisOrchestrator:
     ]
     worker_tools = self._tools_for(read_only=False)
 
-    worker_res = await self._run_loop(
-        messages=worker_messages,
-        tools=worker_tools,
-        phase="solve",
-        effort=solve_effort,
-        read_only=False,
-        stop_at_remaining=verifier_reserve,
-        max_turns=self.cfg.max_solve_turns,
-        update_final=True,
-        enable_checkpoint_nudge=True,
-        require_deliverable=True,
-        initial_files=initial_files,
-        soft_input_tokens=self.cfg.solve_soft_input_tokens,
-        hard_input_tokens=self.cfg.solve_hard_input_tokens,
-    )
-    summary = worker_res.text or self.session.final_message
+    summary = ""
+    try:
+      worker_res = await self._run_loop(
+          messages=worker_messages,
+          tools=worker_tools,
+          phase="solve",
+          effort=solve_effort,
+          read_only=False,
+          stop_at_remaining=verifier_reserve,
+          max_turns=self.cfg.max_solve_turns,
+          update_final=True,
+          enable_checkpoint_nudge=True,
+          require_deliverable=True,
+          initial_files=initial_files,
+          soft_input_tokens=self.cfg.solve_soft_input_tokens,
+          hard_input_tokens=self.cfg.solve_hard_input_tokens,
+          soft_cost_usd=self.cfg.solve_soft_cost_usd,
+          hard_cost_usd=self.cfg.solve_hard_cost_usd,
+      )
+      summary = worker_res.text or self.session.final_message
+    except (taskbridge.Cancelled, asyncio.CancelledError):
+      raise
+    except LLMError as exc:
+      await self.session.log(
+          f"aegis: phase-2 solve degraded gracefully after LLMError ({str(exc)[:250]})"
+      )
+      summary = (
+          self.session.final_message
+          or f"Phase-2 solve stopped cleanly after transient API failure ({str(exc)[:200]}). "
+          "Deliverables written to disk prior to failure were preserved."
+      )
+      self.session.final_message = summary
+      return summary
 
-    # Phase 3: Independent Fresh-Context Adversarial Verifier (up to 2 fix rounds)
+    # Phase 3: Independent Fresh-Context Adversarial Verifier + Non-Destructive Closure
     if verifier_enabled:
       verify_effort = select_effort(self.cfg.spec, "verify", self.cfg)
       verify_tools = self._tools_for(read_only=True)
@@ -1029,13 +1426,12 @@ class AegisOrchestrator:
 
       for round_idx in range(1, self.cfg.max_fix_rounds + 1):
         left = self.session.time_left()
-        if left is not None:
-          if left < min_verifier_needed:
-            await self.session.log(
-                f"aegis: skipping verifier round {round_idx} ({int(left)}s left"
-                f" < {int(min_verifier_needed)}s threshold)"
-            )
-            break
+        if left is not None and left < min_verifier_needed:
+          await self.session.log(
+              f"aegis: skipping verifier round {round_idx} ({int(left)}s left"
+              f" < {int(min_verifier_needed)}s threshold)"
+          )
+          break
 
         verify_stop = (
             self.finish_margin
@@ -1049,7 +1445,6 @@ class AegisOrchestrator:
           review_parts.append(f"## Phase-1 Constraint Ledger\n{plan_text}")
         review_parts.append(f"## Worker Final Summary\n{summary}")
 
-        # Completely fresh conversation — blind to worker chain-of-thought!
         verify_messages = [
             {"role": "system", "content": verify_sys},
             {"role": "user", "content": "\n\n".join(review_parts)},
@@ -1088,7 +1483,7 @@ class AegisOrchestrator:
         await self.session.log(
             f"aegis: verifier round {round_idx} verdict: {verdict[:400]}"
         )
-        if _is_pass_verdict(verdict):
+        if _is_pass_verdict(verdict, hit_deadline=verify_res.hit_deadline):
           await self.session.log(f"aegis: verifier round {round_idx} PASSED")
           break
 
@@ -1099,32 +1494,69 @@ class AegisOrchestrator:
           )
           break
 
-        # Send prioritized defect report back to Worker for targeted fix round
-        worker_messages.append({
-            "role": "user",
-            "content": (
+        # Snapshot pre-fix deliverables before Fix R1 so regressions can roll back cleanly!
+        pre_snapshot = await self._snapshot_deliverables(round_idx, initial_files)
+        pre_summary = summary
+
+        # Send prioritized defect report back to Worker via `_append_user_message`
+        # (never creating consecutive `user` turns!) with strict non-destructive rules.
+        _append_user_message(
+            worker_messages,
+            (
                 f"## Independent Peer Review Findings (Round {round_idx})\n"
-                f"An independent reviewer audited your deliverables and found "
-                f"these defects:\n\n{verdict}\n\n"
-                "Fix EVERY `[CRITICAL G-GATE]` defect first, then address "
-                "remaining rubric/objective gaps. Re-run deterministic audit "
-                "tools on the updated deliverables and reply with your updated "
-                "final engineering summary."
+                f"An independent reviewer audited your deliverables and raised "
+                f"these findings:\n\n{verdict}\n\n"
+                "### Non-Destructive Fix Discipline (MANDATORY)\n"
+                "1. **Verify every finding against the actual governing project"
+                " documents/catalogue FIRST**: Fix genuine hard-gate (`G=0`)"
+                " defects, table/key mismatches, geometry clashes, and missing"
+                " register clauses.\n"
+                "2. **Project-Catalogue Precedence & Cost-Regression Guard**:"
+                " Do NOT blindly abandon a project-authorized catalogue item,"
+                " material, or method (or accept a `>5%` package cost increase)"
+                " solely for a generic external-code tension when the project"
+                " spec permits it and supplies no catalogue substitute —"
+                " resolve such caveats via explicit `design_basis.md` and"
+                " register notes while preserving cost-optimal compliant scope.\n"
+                "3. **NEVER delete required deliverable rows, entity keys, or"
+                " schedule coverage** to silence an open caveat.\n"
+                "4. **Mandatory Post-Fix Deterministic Re-Audit**: Re-run"
+                " `audit_tables_reconcile`, `audit_constraint_register`, and"
+                " applicable `audit_zip`/`audit_xlsx`/`audit_dxf`/`audit_ifc`"
+                " checks on ALL updated deliverables before replying with your"
+                " updated final engineering summary."
             ),
-        })
-        fix_res = await self._run_loop(
-            messages=worker_messages,
-            tools=worker_tools,
-            phase=f"fix-r{round_idx}",
-            effort=solve_effort,
-            read_only=False,
-            stop_at_remaining=self.finish_margin,
-            max_turns=self.cfg.max_fix_turns,
-            update_final=True,
-            enable_checkpoint_nudge=False,
         )
-        if fix_res.text:
-          summary = fix_res.text
+        try:
+          fix_res = await self._run_loop(
+              messages=worker_messages,
+              tools=worker_tools,
+              phase=f"fix-r{round_idx}",
+              effort=solve_effort,
+              read_only=False,
+              stop_at_remaining=self.finish_margin,
+              max_turns=self.cfg.max_fix_turns,
+              update_final=True,
+              enable_checkpoint_nudge=False,
+          )
+          rolled_back = await self._verify_or_rollback_fix(round_idx, pre_snapshot)
+          if rolled_back:
+            summary = pre_summary
+            self.session.final_message = pre_summary
+          elif fix_res.text:
+            summary = fix_res.text
+        except (taskbridge.Cancelled, asyncio.CancelledError):
+          raise
+        except LLMError as exc:
+          await self.session.log(
+              f"aegis: fix round {round_idx} degraded gracefully after LLMError"
+              f" ({str(exc)[:250]})"
+          )
+          rolled_back = await self._verify_or_rollback_fix(round_idx, pre_snapshot)
+          if rolled_back:
+            summary = pre_summary
+            self.session.final_message = pre_summary
+          break
 
     return summary or self.session.final_message
 

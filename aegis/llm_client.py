@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import email.utils
 import json
+import math
+import random
 import re
+import time
 from typing import Any, Awaitable, Callable
 
 import httpx
@@ -14,6 +18,10 @@ from aegis.config import HarnessConfig, ModelSpec, TokenTelemetry
 import taskbridge
 
 RETRY_WAITS = (5, 15, 30, 60, 120)
+MAX_RETRY_TOTAL_SEC = 1140.0  # ~19 min outage-proof retry ceiling
+MAX_SINGLE_CALL_SEC = 1200.0  # 20 min hard cap on a single LLM call
+STREAM_IDLE_STALL_SEC = 300.0  # 5 min semantic-delta stall watchdog
+MAX_TOOL_ARGS_BYTES = 10 * 1024 * 1024
 MIN_OUTPUT_TOKENS = 1024
 CONTEXT_MARGIN = 1024
 
@@ -29,6 +37,28 @@ CLAUDE_FORBIDDEN_PARAMS = frozenset(
     {"temperature", "top_p", "top_k", "budget_tokens"}
 )
 
+BILLING_EXHAUSTED_RE = re.compile(
+    r"no\s+credits?\s+remaining"
+    r"|insufficient[_\s-]?quota"
+    r"|credit\s+balance\s+is\s+too\s+low"
+    r"|billing[^.\n]{0,60}(?:hard\s+limit|exceeded|exhausted|disabled|inactive)"
+    r"|out\s+of\s+credits?",
+    re.I,
+)
+TRANSIENT_QUOTA_RE = re.compile(
+    r"\b(429|500|502|503|504|resource_exhausted|rate[_\s-]?limit(?:ed)?"
+    r"|quota\s+exceeded|tokens?\s+per\s+minute|requests?\s+per\s+minute"
+    r"|overloaded|temporarily\s+unavailable|too\s+many\s+requests)\b",
+    re.I,
+)
+TRANSIENT_ERROR_TYPES = frozenset({
+    "rate_limit_error",
+    "overloaded_error",
+    "server_error",
+    "api_error",
+    "resource_exhausted",
+    "service_unavailable",
+})
 CONTEXT_FULL_RE = re.compile(
     r"context.?(length|window|size|limit)|maximum context|too many tokens"
     r"|prompt is too long|maximum prompt length"
@@ -80,10 +110,38 @@ class LLMError(RuntimeError):
 class HTTPStatusError(LLMError):
   """HTTP error returned by the model endpoint."""
 
-  def __init__(self, status_code: int, message: str):
+  def __init__(
+      self,
+      status_code: int,
+      message: str,
+      *,
+      retry_after: float | None = None,
+  ):
     super().__init__(f"HTTP {status_code}: {message}")
     self.status_code = status_code
     self.body = message
+    self.retry_after = retry_after
+
+
+def _parse_retry_after(raw: str | None) -> float | None:
+  """Parses HTTP `Retry-After` header (seconds or HTTP-date) into float seconds."""
+  if not raw or not raw.strip():
+    return None
+  s = raw.strip()
+  try:
+    val = float(s)
+    if math.isfinite(val) and val >= 0:
+      return min(val, 180.0)
+  except ValueError:
+    pass
+  try:
+    dt = email.utils.parsedate_to_datetime(s)
+    delta = dt.timestamp() - time.time()
+    if math.isfinite(delta) and delta > 0:
+      return min(delta, 180.0)
+  except (TypeError, ValueError, OverflowError):
+    pass
+  return None
 
 
 class OutOfTime(LLMError):
@@ -144,9 +202,15 @@ def merge_thinking_blocks(
 
 
 def merge_extra(old: Any, new: Any, key: str = "") -> Any:
-  """Recursively merges provider-specific extra fields from stream deltas."""
+  """Recursively merges provider-specific extra fields from stream deltas.
+
+  Never overwrites a non-empty string (such as Gemini `thought_signature`)
+  with a trailing empty `""` delta.
+  """
   if key == "thinking_blocks" and isinstance(new, list):
     return merge_thinking_blocks(old if isinstance(old, list) else [], new)
+  if isinstance(old, str) and old and isinstance(new, str) and not new:
+    return old
   if isinstance(old, dict) and isinstance(new, dict):
     merged_dict = dict(old)
     for k, v in new.items():
@@ -207,28 +271,78 @@ def strip_all_thinking_blocks(messages: list[dict[str, Any]]) -> int:
 def parse_tool_arguments(call: dict[str, Any]) -> dict[str, Any] | str:
   """Parses a tool call's JSON arguments or returns an error string.
 
-  Rewrites `call["arguments"]` as canonical JSON (`"{}"` on error) so endpoints
-  do not reject history containing malformed JSON arguments.
+  Rewrites `call["arguments"]` as canonical JSON (`"{}"` on error) with
+  `allow_nan=False` (rejecting `1e400 -> Infinity`), depth/size protection,
+  and dict-valued argument support.
   """
   def _reject_const(const: str) -> None:
     raise ValueError(f"{const} is not valid JSON")
 
+  raw_args = call.get("arguments")
   try:
-    args = json.loads(call.get("arguments") or "{}", parse_constant=_reject_const)
+    if isinstance(raw_args, dict):
+      args = raw_args
+    elif raw_args is None or raw_args == "":
+      args = {}
+    elif isinstance(raw_args, str):
+      if len(raw_args.encode("utf-8", "replace")) > MAX_TOOL_ARGS_BYTES:
+        raise ValueError("tool arguments exceed maximum allowed size")
+      args = json.loads(raw_args, parse_constant=_reject_const)
+    else:
+      raise ValueError("arguments must be a JSON object or string")
     if not isinstance(args, dict):
       raise ValueError("arguments must be a JSON object")
     call["arguments"] = (
-        json.dumps(args, ensure_ascii=False)
+        json.dumps(args, ensure_ascii=False, allow_nan=False)
         .encode("utf-8", "replace")
         .decode("utf-8")
     )
     return args
-  except ValueError as exc:
+  except (ValueError, TypeError, RecursionError) as exc:
     call["arguments"] = "{}"
     return (
         f"error: tool call arguments are not a valid JSON object ({exc}); "
         "send the call again with valid JSON"
     )
+
+
+def coerce_strict_tool_args(
+    args: dict[str, Any], schema: dict[str, Any]
+) -> dict[str, Any] | str:
+  """Validates/coerces boolean schema properties strictly (never `"false"` -> `True`)."""
+  props = schema.get("properties") if isinstance(schema, dict) else None
+  if not isinstance(props, dict) or not args:
+    return args
+  out = dict(args)
+  for k, val in list(out.items()):
+    pspec = props.get(k)
+    if not isinstance(pspec, dict):
+      continue
+    ptype = pspec.get("type")
+    is_bool_prop = ptype == "boolean" or (
+        isinstance(ptype, list) and "boolean" in ptype
+    )
+    if not is_bool_prop or val is None or isinstance(val, bool):
+      continue
+    if isinstance(val, str):
+      low = val.strip().lower()
+      if low in ("true", "1", "yes"):
+        out[k] = True
+      elif low in ("false", "0", "no"):
+        out[k] = False
+      else:
+        return (
+            f"error: parameter {k!r} expects a JSON boolean (true/false), got"
+            f" {val!r}"
+        )
+    elif isinstance(val, int) and val in (0, 1):
+      out[k] = bool(val)
+    else:
+      return (
+          f"error: parameter {k!r} expects a JSON boolean (true/false), got"
+          f" {type(val).__name__}"
+      )
+  return out
 
 
 class Reply:
@@ -244,6 +358,9 @@ class Reply:
     self.output_tokens: int = 0
     self.cache_read_tokens: int = 0
     self._by_id: dict[str, int] = {}
+    self._idx_to_key: dict[int, int] = {}
+    self._call_order: dict[int, tuple[int, int]] = {}
+    self._call_seq: int = 0
     self._last_key: int | None = None
 
   def add_delta(self, delta: dict[str, Any]) -> None:
@@ -266,22 +383,31 @@ class Reply:
         self.add_call_delta(part)
 
   def add_call_delta(self, part: dict[str, Any]) -> None:
-    """Accumulates one streamed tool-call delta, preserving extra_content."""
+    """Accumulates one streamed tool-call delta, preserving extra_content & index order."""
     call_id = part.get("id") or ""
     fn = part.get("function") if isinstance(part.get("function"), dict) else {}
     name = fn.get("name") or ""
     idx = part.get("index")
+    if isinstance(idx, bool):
+      idx = None
 
     if isinstance(idx, int):
-      if (
-          idx in self.calls
-          and call_id
-          and self.calls[idx]["id"]
-          and self.calls[idx]["id"] != call_id
-      ):
-        key = max(self.calls) + 1
+      if call_id and call_id in self._by_id:
+        key = self._by_id[call_id]
+      elif idx in self._idx_to_key:
+        cur_key = self._idx_to_key[idx]
+        if (
+            call_id
+            and self.calls[cur_key]["id"]
+            and self.calls[cur_key]["id"] != call_id
+        ):
+          key = max(self.calls) + 1
+          self._idx_to_key[idx] = key
+        else:
+          key = cur_key
       else:
-        key = idx
+        key = idx if idx not in self.calls else max(self.calls) + 1
+        self._idx_to_key[idx] = key
     elif call_id and call_id in self._by_id:
       key = self._by_id[call_id]
     elif (
@@ -301,13 +427,20 @@ class Reply:
           "extra": {},
           "function_extra": {},
       }
+      wire_idx = idx if isinstance(idx, int) else key
+      self._call_order[key] = (wire_idx, self._call_seq)
+      self._call_seq += 1
     if call_id:
       self._by_id[call_id] = key
 
     call = self.calls[key]
     call["id"] = call["id"] or call_id
     call["name"] = call["name"] or name
-    call["arguments"] += fn.get("arguments") or ""
+    raw_arg_delta = fn.get("arguments")
+    if isinstance(raw_arg_delta, str):
+      call["arguments"] += raw_arg_delta
+    elif isinstance(raw_arg_delta, dict):
+      call["arguments"] = json.dumps(raw_arg_delta, ensure_ascii=False)
     call_extra = {
         k: v
         for k, v in part.items()
@@ -378,7 +511,12 @@ class Reply:
       self.cache_read_tokens = max(self.cache_read_tokens, int(cached))
 
   def finalize_calls(self, turn_index: int) -> None:
-    """Assigns synthetic IDs to nameless-ID calls and strips chat tokens."""
+    """Sorts calls by canonical protocol `index`, assigns synthetic IDs & cleans names."""
+    ordered_items = sorted(
+        self.calls.items(),
+        key=lambda kv: self._call_order.get(kv[0], (kv[0], 0)),
+    )
+    self.calls = dict(ordered_items)
     for n, call in self.calls.items():
       call["id"] = call["id"] or f"call_{n}_{turn_index}"
       call["name"] = call["name"].split("<|")[0].strip()
@@ -585,9 +723,14 @@ def build_openai_payload(
         continue
       payload[k] = v
 
-  # Defensive final guard (including nested extra_body.google.thinking_config)
+  # Defensive final guard scoped strictly to generation config fields
+  # (NEVER mutates `tools` parameter schemas or user `messages`!).
   if spec.forbid_thinking_budget:
-    _strip_nested_keys(payload, GEMINI_FORBIDDEN_PARAMS)
+    for k in GEMINI_FORBIDDEN_PARAMS:
+      payload.pop(k, None)
+    for cfg_key in ("extra_body", "google", "generationConfig", "thinking_config", "thinkingConfig"):
+      if cfg_key in payload:
+        _strip_nested_keys(payload[cfg_key], GEMINI_FORBIDDEN_PARAMS)
   if spec.forbid_vertex_claude_params:
     for k in CLAUDE_FORBIDDEN_PARAMS:
       payload.pop(k, None)
@@ -937,7 +1080,7 @@ def append_tool_results(
       text = res
       images = []
     else:
-      text = getattr(res, "text", str(res))
+      text = res.text if hasattr(res, "text") else str(res)
       images = list(getattr(res, "images", None) or [])
 
     if time_footer and idx == len(call_results) - 1:
@@ -984,15 +1127,40 @@ def append_tool_results(
 
 
 def classify_stream_error(error: Any) -> LLMError:
-  """Classifies an in-stream error object as bad request or transient cut."""
+  """Classifies an in-stream error object as retryable transient cut vs bad request.
+
+  Checks transient HTTP/gRPC quota/rate-limit/5xx statuses BEFORE `CONTEXT_FULL_RE`
+  so an in-stream 429 `"Quota exceeded for metric 'Input tokens per minute'"`
+  retries with backoff instead of triggering a destructive compaction loop!
+  """
   if isinstance(error, dict):
     msg = str(error.get("message") or error)
     err_type = error.get("type")
     err_code = error.get("code")
+    err_status = error.get("status")
   else:
     msg = str(error)
     err_type = None
     err_code = None
+    err_status = None
+
+  code_int: int | None = None
+  if isinstance(err_code, int):
+    code_int = err_code
+  elif isinstance(err_code, str) and err_code.isdigit():
+    code_int = int(err_code)
+
+  if BILLING_EXHAUSTED_RE.search(msg):
+    return LLMError(f"billing/credit exhaustion (non-retryable): {msg}")
+
+  if (
+      code_int in (408, 409, 429)
+      or (code_int is not None and code_int >= 500)
+      or str(err_type or "").lower() in TRANSIENT_ERROR_TYPES
+      or str(err_status or "").lower() in TRANSIENT_ERROR_TYPES
+      or TRANSIENT_QUOTA_RE.search(msg)
+  ):
+    return StreamCut(f"stream reported transient error: {msg}")
   if ({err_type, err_code} & BAD_REQUEST_TYPES) or CONTEXT_FULL_RE.search(msg):
     return StreamBadRequest(msg)
   return StreamCut(f"stream reported error: {msg}")
@@ -1007,6 +1175,8 @@ class LLMClient:
       telemetry: TokenTelemetry | None = None,
       transport: httpx.AsyncBaseTransport | None = None,
       retry_waits: tuple[float, ...] = RETRY_WAITS,
+      max_retry_total_sec: float | None = None,
+      stream_idle_stall_sec: float = STREAM_IDLE_STALL_SEC,
   ):
     self.cfg = cfg
     self.spec: ModelSpec = cfg.spec
@@ -1014,6 +1184,13 @@ class LLMClient:
     self.api_style: str = cfg.api_style
     self.telemetry = telemetry or TokenTelemetry(cfg.spec)
     self._retry_waits = retry_waits
+    self._custom_retry_waits = retry_waits is not RETRY_WAITS
+    self._max_retry_total_sec = (
+        MAX_RETRY_TOTAL_SEC
+        if max_retry_total_sec is None
+        else max(0.0, float(max_retry_total_sec))
+    )
+    self._stream_idle_stall_sec = max(1.0, float(stream_idle_stall_sec))
 
     self.output_ceiling: int = cfg.max_output_tokens
     self.max_output: int = cfg.max_output_tokens
@@ -1022,6 +1199,7 @@ class LLMClient:
     self.token_limit_param: str = "max_completion_tokens"
     self.effort_supported: bool = bool(cfg.spec.effort_levels)
     self._effort_cap: str | None = None
+    self._last_sent_effort: str | None = None
     self.use_responses: bool = (
         bool(cfg.spec.use_responses_api) and self.api_style == "openai"
     )
@@ -1099,6 +1277,7 @@ class LLMClient:
     if (
         self.use_responses
         or self.api_style != "openai"
+        or self.spec.family not in ("openai", "unknown")
         or not RESPONSES_ONLY_RE.search(error)
     ):
       return False
@@ -1118,8 +1297,14 @@ class LLMClient:
   def _clamp_effort(self, error: str) -> bool:
     if self._effort_cap == "high":
       return False
-    if re.search(r"\bxhigh\b", error, re.I) and re.search(
-        r"reasoning[._]effort|invalid.?value|supported values", error, re.I
+    mentions_effort = bool(
+        re.search(
+            r"reasoning[._]effort|invalid.?value|supported values", error, re.I
+        )
+    )
+    if mentions_effort and (
+        re.search(r"\bxhigh\b", error, re.I)
+        or self._last_sent_effort == "xhigh"
     ):
       self._effort_cap = "high"
       return True
@@ -1213,6 +1398,7 @@ class LLMClient:
     active_effort = effort if self.effort_supported else None
     if active_effort == "xhigh" and self._effort_cap == "high":
       active_effort = "high"
+    self._last_sent_effort = active_effort
     url, headers = self.endpoint_url_and_headers()
 
     if self.api_style == "anthropic":
@@ -1252,7 +1438,10 @@ class LLMClient:
 
     reply = Reply()
     left = session.time_left() if session is not None else None
-    call_timeout = None if left is None else max(0.1, left - reserve)
+    if left is None:
+      call_timeout: float | None = MAX_SINGLE_CALL_SEC
+    else:
+      call_timeout = min(MAX_SINGLE_CALL_SEC, max(0.1, left - reserve))
 
     async def _read_stream() -> None:
       async with self._http.stream(
@@ -1261,7 +1450,10 @@ class LLMClient:
         if resp.status_code >= 400:
           body_bytes = await resp.aread()
           body_text = body_bytes.decode("utf-8", "replace")[:2000]
-          raise HTTPStatusError(resp.status_code, body_text)
+          retry_after = _parse_retry_after(resp.headers.get("retry-after"))
+          raise HTTPStatusError(
+              resp.status_code, body_text, retry_after=retry_after
+          )
         if self.api_style == "anthropic":
           await self._parse_anthropic_sse(resp, reply)
         elif self.use_responses:
@@ -1292,6 +1484,36 @@ class LLMClient:
     reply.finalize_calls(len(messages))
     return reply
 
+  async def _iter_sse_events(self, resp: httpx.Response):
+    """Spec-compliant multiline SSE `data:` event iterator with stall watchdog."""
+    buf: list[str] = []
+    last_semantic = time.monotonic()
+    async for line in resp.aiter_lines():
+      if time.monotonic() - last_semantic > self._stream_idle_stall_sec:
+        raise StreamCut(
+            f"stream stalled for >{int(self._stream_idle_stall_sec)}s without"
+            " semantic events"
+        )
+      if line == "":
+        if buf:
+          payload = "\n".join(buf)
+          buf.clear()
+          if payload:
+            last_semantic = time.monotonic()
+            yield payload
+        continue
+      if line.startswith(":"):
+        continue
+      if line.startswith("data:"):
+        val = line[5:]
+        if val.startswith(" "):
+          val = val[1:]
+        buf.append(val)
+    if buf:
+      payload = "\n".join(buf)
+      if payload:
+        yield payload
+
   async def _parse_openai_sse(
       self, resp: httpx.Response, reply: Reply
   ) -> None:
@@ -1304,24 +1526,28 @@ class LLMClient:
       choices = data.get("choices") or []
       if choices:
         choice = choices[0]
-        reply.finish = choice.get("finish_reason") or "stop"
         msg = choice.get("message") or {}
         reply.add_delta(msg)
+        fr = choice.get("finish_reason")
+        if fr:
+          reply.finish = fr
+        elif reply.calls:
+          reply.finish = "tool_calls"
+        elif reply.text or reply.reasoning:
+          reply.finish = "stop"
       return
 
-    async for line in resp.aiter_lines():
-      if not line or line.startswith(":"):
+    corrupt_chunks = 0
+    async for raw in self._iter_sse_events(resp):
+      stripped = raw.strip()
+      if not stripped:
         continue
-      if not line.startswith("data:"):
-        continue
-      raw = line[5:].strip()
-      if not raw:
-        continue
-      if raw == "[DONE]":
+      if stripped == "[DONE]":
         break
       try:
-        chunk = json.loads(raw)
+        chunk = json.loads(stripped)
       except ValueError:
+        corrupt_chunks += 1
         continue
       if not isinstance(chunk, dict):
         continue
@@ -1337,6 +1563,12 @@ class LLMClient:
       delta = choice.get("delta")
       if isinstance(delta, dict):
         reply.add_delta(delta)
+
+    if corrupt_chunks > 0 and (reply.finish is None or reply.calls):
+      raise StreamCut(
+          f"SSE stream contained {corrupt_chunks} malformed JSON event(s)",
+          reply=reply,
+      )
 
   def _populate_responses_reply(
       self,
@@ -1405,18 +1637,14 @@ class LLMClient:
     done_items: list[dict[str, Any]] = []
     calls_by_item_id: dict[str, int] = {}
 
-    async for line in resp.aiter_lines():
-      if not line or line.startswith(":"):
+    async for raw in self._iter_sse_events(resp):
+      stripped = raw.strip()
+      if not stripped:
         continue
-      if not line.startswith("data:"):
-        continue
-      raw = line[5:].strip()
-      if not raw:
-        continue
-      if raw == "[DONE]":
+      if stripped == "[DONE]":
         break
       try:
-        event = json.loads(raw)
+        event = json.loads(stripped)
       except ValueError:
         continue
       if not isinstance(event, dict):
@@ -1482,17 +1710,53 @@ class LLMClient:
   async def _parse_anthropic_sse(
       self, resp: httpx.Response, reply: Reply
   ) -> None:
-    blocks_by_idx: dict[int, dict[str, Any]] = {}
-    thinking_accum: list[dict[str, Any]] = []
+    content_type = (resp.headers.get("content-type") or "").lower()
+    if "application/json" in content_type:
+      data = json.loads((await resp.aread()).decode("utf-8", "replace"))
+      if data.get("type") == "error" or data.get("error"):
+        raise classify_stream_error(data.get("error") or data)
+      reply.update_usage(data.get("usage"))
+      thinking_accum: list[dict[str, Any]] = []
+      for idx, cb in enumerate(data.get("content") or ()):
+        if not isinstance(cb, dict):
+          continue
+        ctype = cb.get("type")
+        if ctype == "text":
+          reply.text += cb.get("text") or ""
+        elif ctype == "tool_use":
+          reply.add_call_delta({
+              "index": idx,
+              "id": cb.get("id") or "",
+              "function": {
+                  "name": cb.get("name") or "",
+                  "arguments": json.dumps(
+                      cb.get("input") if isinstance(cb.get("input"), dict) else {},
+                      ensure_ascii=False,
+                  ),
+              },
+          })
+        elif ctype in ("thinking", "redacted_thinking"):
+          thinking_accum = merge_thinking_blocks(thinking_accum, [cb])
+      if thinking_accum:
+        reply.extra["thinking_blocks"] = thinking_accum
+      sr = data.get("stop_reason")
+      if sr:
+        reply.finish = "length" if sr == "max_tokens" else sr
+      elif reply.calls:
+        reply.finish = "tool_use"
+      elif reply.text:
+        reply.finish = "end_turn"
+      return
 
-    async for line in resp.aiter_lines():
-      if not line or not line.startswith("data:"):
-        continue
-      raw = line[5:].strip()
-      if not raw:
+    blocks_by_idx: dict[int, dict[str, Any]] = {}
+    thinking_accum = []
+
+    async for raw in self._iter_sse_events(resp):
+      stripped = raw.strip()
+      if not stripped:
         continue
       try:
-        event = json.loads(raw)
+        event = json.loads(stripped)
       except ValueError:
         continue
       if not isinstance(event, dict):
@@ -1586,9 +1850,12 @@ class LLMClient:
       head: str | None = None,
       on_context_full: Callable[[str], Awaitable[bool]] | None = None,
   ) -> Reply:
-    """Streams one completion with retries, backoff, 400/413 recovery, and usage reporting."""
+    """Streams one completion with jittered retries, Retry-After, 400/413 recovery & usage."""
     waits = iter(self._retry_waits)
+    retry_started_at = time.monotonic()
+    last_heartbeat = retry_started_at
     while True:
+      retry_after_hint: float | None = None
       try:
         reply = await self._stream_once(
             messages=messages,
@@ -1622,8 +1889,11 @@ class LLMClient:
             session=session,
         ):
           continue
+        if BILLING_EXHAUSTED_RE.search(exc.body):
+          raise
         if not (exc.status_code in (408, 409, 429) or exc.status_code >= 500):
           raise
+        retry_after_hint = exc.retry_after
         failure: Exception = exc
       except StreamBadRequest as exc:
         if await self._remedy(
@@ -1638,20 +1908,40 @@ class LLMClient:
         await self._record_reply_usage(exc.reply, phase, session)
         failure = exc
 
-      wait = next(waits, None)
-      if wait is None:
-        raise failure
+      base_wait = next(waits, None)
+      if base_wait is None:
+        if self._custom_retry_waits:
+          raise failure
+        elapsed_retry = time.monotonic() - retry_started_at
+        if elapsed_retry >= self._max_retry_total_sec:
+          raise failure
+        base_wait = 90.0
+
+      if retry_after_hint is not None:
+        wait = max(0.05, min(180.0, retry_after_hint))
+      elif self._custom_retry_waits:
+        wait = float(base_wait)
+      else:
+        wait = max(1.0, float(base_wait) * random.uniform(0.8, 1.2))
+
       left = session.time_left() if session is not None else None
       if left is not None and left - wait < reserve:
         if session is not None:
           await session.log(
               f"llm[{phase}]: failed ({str(failure)[:250]}); no time to wait"
-              f" {wait}s"
+              f" {wait:.1f}s"
           )
         raise OutOfTime(str(failure)[:300]) from failure
       if session is not None:
         await session.log(
             f"llm[{phase}]: transient error ({str(failure)[:250]}); retrying in"
-            f" {wait}s"
+            f" {wait:.1f}s"
         )
+        now = time.monotonic()
+        if now - last_heartbeat >= 300.0:
+          last_heartbeat = now
+          await session.log(
+              f"llm[{phase}]: outage-retry heartbeat (elapsed"
+              f" {int(now - retry_started_at)}s)"
+          )
       await asyncio.sleep(wait)

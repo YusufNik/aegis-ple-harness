@@ -11,11 +11,13 @@ import asyncio
 import base64
 import io
 import json
+import math
 import os
 import re
 import stat
 import subprocess
 import sys
+import time
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -70,6 +72,10 @@ class MockTaskSession:
 
     async def exec(self, command: str, timeout_sec: int = 120) -> dict[str, Any]:
         self.exec_calls.append((command, timeout_sec))
+        # Bare `python3` inside the simulated task container must resolve to the test
+        # interpreter (which has ifcopenshell), regardless of the outer PATH.
+        env = os.environ.copy()
+        env["PATH"] = os.path.dirname(sys.executable) + os.pathsep + env.get("PATH", "")
         proc = subprocess.run(
             ["bash", "-c", command],
             cwd=self.workdir,
@@ -77,6 +83,7 @@ class MockTaskSession:
             text=True,
             timeout=timeout_sec,
             check=False,
+            env=env,
         )
         raw_out = proc.stdout + proc.stderr
         truncated = len(raw_out) > self._exec_output_limit
@@ -179,6 +186,8 @@ def test_tool_definitions_contract() -> None:
         "audit_docx",
         "audit_zip",
         "verify_units_math",
+        "audit_constraint_register",
+        "audit_tables_reconcile",
     }
     for n in names:
         assert n != "web_search"
@@ -195,6 +204,8 @@ def test_tool_definitions_contract() -> None:
     assert "edit_file" not in ro_defs
     assert "audit_ifc" in ro_defs
     assert "inspect_pdf" in ro_defs
+    assert "audit_constraint_register" in ro_defs
+    assert "audit_tables_reconcile" in ro_defs
 
 
 def test_read_only_and_error_handling_and_cancellation(env: Any) -> None:
@@ -446,19 +457,29 @@ def test_pdf_and_vision_tools(env: Any) -> None:
     assert sum(v for k, v in vdata["symbol_counts"].items() if k.startswith("SD-")) == 3
     assert sum(v for k, v in vdata["symbol_counts"].items() if k.startswith("CR-")) == 2
 
-    # extract_drawing_text on raster PNG drawing: 2x2 grid overview + tiles + single tile_index
+    # extract_drawing_text on raster PNG drawing: overview-first default (1 img), attach_tiles=True (5 imgs), + single tile_index
     raster_path = workdir / "sheet_e101.png"
     Image.new("RGB", (800, 600), color=(255, 255, 255)).save(raster_path, format="PNG")
-    res_grid = asyncio.run(
+    res_grid_ov = asyncio.run(
         execute_tool(
             "extract_drawing_text",
             {"path": "sheet_e101.png", "grid_rows": 2, "grid_cols": 2},
             ctx,
         )
     )
-    assert not res_grid.is_error
-    # 1 overview + 4 tiles
-    assert len(res_grid.images) == 5
+    assert not res_grid_ov.is_error
+    assert len(res_grid_ov.images) == 1  # Pareto overview-first default
+
+    res_grid_all = asyncio.run(
+        execute_tool(
+            "extract_drawing_text",
+            {"path": "sheet_e101.png", "grid_rows": 2, "grid_cols": 2, "attach_tiles": True},
+            ctx,
+        )
+    )
+    assert not res_grid_all.is_error
+    # 1 overview + 4 tiles when attach_tiles=True
+    assert len(res_grid_all.images) == 5
 
     res_tile = asyncio.run(
         execute_tool(
@@ -1198,7 +1219,23 @@ def test_v2_mep_clearance_and_compact_vlm_budget(env: Any) -> None:
     )
     m.write(str(ifc_clr))
 
-    res_clr = asyncio.run(execute_tool("audit_ifc", {"path": "mep_clearance.ifc"}, ctx))
+    # Default opt-in clearances = 0.0 (zero hardcoded dev-task thresholds -> passes cleanly)
+    res_clr_default = asyncio.run(execute_tool("audit_ifc", {"path": "mep_clearance.ifc"}, ctx))
+    assert not res_clr_default.is_error
+    assert json.loads(res_clr_default.text)["status"] == "pass"
+
+    # Explicit opt-in clearances (300 mm tray stack + 2600 mm overhead clear-height)
+    res_clr = asyncio.run(
+        execute_tool(
+            "audit_ifc",
+            {
+                "path": "mep_clearance.ifc",
+                "min_tray_clearance_mm": 300.0,
+                "min_clear_height_mm": 2600.0,
+            },
+            ctx,
+        )
+    )
     assert not res_clr.is_error
     cdata = json.loads(res_clr.text)
     assert cdata["clashes"]["total_clashes"] == 0
@@ -1346,26 +1383,31 @@ def test_v21_ifc_micro_overlap_gate(env: Any) -> None:
     )
     m.write(str(ifc_micro))
 
-    res = asyncio.run(execute_tool("audit_ifc", {"path": "mep_micro_overlap.ifc"}, ctx))
+    res = asyncio.run(
+        execute_tool("audit_ifc", {"path": "mep_micro_overlap.ifc", "container_check": False}, ctx)
+    )
     assert not res.is_error
     data = json.loads(res.text)
+    assert data["clashes"]["authority"] == "serve_trianglebvh_fallback"
     assert data["status"] == "fail"
     clashes = data["clashes"]
     assert clashes["tolerance_mm"] == pytest.approx(0.1)
     assert clashes["min_touch_clearance_mm"] == pytest.approx(1.0)
     assert clashes["hard_clash_count"] == 0
     assert clashes["micro_overlap_count"] == 1
+    # v3.0 calibration (#269): same-service flush joint touches are ADVISORY (graders ignore them)
     assert clashes["coplanar_touch_count"] == 1
-    assert clashes["mep_coplanar_touch_count"] == 1
+    assert clashes["mep_coplanar_touch_count"] == 0
     mo = clashes["micro_overlaps"][0]
     assert mo["severity"] == "micro_overlap"
     assert mo["min_overlap_mm"] == pytest.approx(1.0, abs=0.05)
     assert {mo["a"]["name"], mo["b"]["name"]} == {"CHW-ENGAGE-1", "CHW-ENGAGE-2"}
     ct = clashes["coplanar_touches"][0]
-    assert ct["severity"] == "coplanar_touch"
+    assert ct["severity"] == "advisory_touch"
+    assert ct["contact"] == "end_joint"
     assert ct["gap_mm"] == pytest.approx(0.0, abs=0.01)
     assert {ct["a"]["name"], ct["b"]["name"]} == {"CHW-FLUSH-1", "CHW-FLUSH-2"}
-    assert any("bvh:0" in issue and "2-5 mm" in issue for issue in data["issues"])
+    assert any("2-5 mm" in issue for issue in data["issues"])
 
     # Standalone 0.000 mm coplanar flush pair -> status == "fail"
     ifc_touch = workdir / "mep_coplanar_only.ifc"
@@ -1395,12 +1437,17 @@ def test_v21_ifc_micro_overlap_gate(env: Any) -> None:
         pset_name="Pset_DCM_Routing", pset_props={"Service": "CHW"},
     )
     m2.write(str(ifc_touch))
-    res_touch = asyncio.run(execute_tool("audit_ifc", {"path": "mep_coplanar_only.ifc"}, ctx))
+    res_touch = asyncio.run(
+        execute_tool("audit_ifc", {"path": "mep_coplanar_only.ifc", "container_check": False}, ctx)
+    )
     tdata = json.loads(res_touch.text)
-    assert tdata["status"] == "fail"
+    # Same-service flush butt joint: advisory only -> passes (matches ifcclash-default graders)
+    assert tdata["status"] == "pass"
+    assert tdata["verdicts"]["mesh_contacts"] == "PASS"
     assert tdata["clashes"]["hard_clash_count"] == 0
     assert tdata["clashes"]["micro_overlap_count"] == 0
     assert tdata["clashes"]["coplanar_touch_count"] == 1
+    assert tdata["clashes"]["advisory_touch_count"] == 1
 
     # Standalone 3.0 mm clearance gap pair -> status == "pass" (0 clashes, 0 overlaps, 0 touches!)
     ifc_clear = workdir / "mep_clean_3mm.ifc"
@@ -1606,7 +1653,7 @@ def test_v25_bounded_file_cache_reuse_invalidation_and_lru(
     asyncio.run(execute_tool("inspect_pdf", {"path": "lru_a.pdf", "pages": [1]}, ctx))
     asyncio.run(execute_tool("inspect_pdf", {"path": "lru_b.pdf", "pages": [1]}, ctx))
     cache_dir = scratch / ws_mod.FILE_CACHE_DIRNAME
-    cached_files = list(cache_dir.iterdir())
+    cached_files = list(cache_dir.rglob("cache_*"))
     total_cached = sum(p.stat().st_size for p in cached_files)
     assert total_cached <= 2 * 1024 * 1024
     assert len(cached_files) == 1  # oldest entry evicted cleanly!
@@ -1704,3 +1751,517 @@ def test_v27_ifc_express_schema_validation_gate(env: Any) -> None:
     assert ddata["status"] == "fail"
     assert any("gate_0" in issue for issue in ddata["issues"])
     assert list(scratch.iterdir()) == []
+
+
+# ---------------------------------------------------------------------------
+# 12. AEGIS-PLE v3.0 Stage-2 Red-Team & High-ROI Tool Regression Suite (#247)
+# ---------------------------------------------------------------------------
+
+
+def test_v3_edit_file_speed_oom_strict_bool_and_paginated_list_files(env: Any) -> None:
+    _, ctx, workdir, _ = env
+
+    # R1: 240 KB file with 120,000 matches MUST NOT stall the event loop (was 28.13 s -> < 0.2 s!)
+    big_txt = workdir / "repeated_240kb.txt"
+    big_txt.write_bytes(b"x\n" * 120_000)
+    t0 = time.monotonic()
+    res_amb = asyncio.run(
+        execute_tool(
+            "edit_file",
+            {"path": "repeated_240kb.txt", "old_text": "x", "new_text": "y"},
+            ctx,
+        )
+    )
+    dt = time.monotonic() - t0
+    assert res_amb.is_error and "matched 120000 times" in res_amb.text
+    assert res_amb.metadata["lines"] == list(range(1, 21))
+    assert dt < 0.5, f"edit_file took {dt:.3f}s (expected < 0.5s)"
+
+    # R1: Unbounded replace_all expansion rejected cleanly BEFORE OOM
+    res_oom = asyncio.run(
+        execute_tool(
+            "edit_file",
+            {
+                "path": "repeated_240kb.txt",
+                "old_text": "x",
+                "new_text": "A" * 500,
+                "replace_all": True,
+            },
+            ctx,
+        )
+    )
+    assert res_oom.is_error and "safety cap" in res_oom.text
+
+    # R9: Strict boolean coercion (rejects "false" -> True!)
+    res_b1 = asyncio.run(
+        execute_tool("write_file", {"path": "b.txt", "content": "hi", "append": "false"}, ctx)
+    )
+    assert res_b1.is_error and "boolean" in res_b1.text
+    res_b2 = asyncio.run(
+        execute_tool(
+            "edit_file",
+            {"path": "repeated_240kb.txt", "old_text": "x", "new_text": "y", "replace_all": "false"},
+            ctx,
+        )
+    )
+    assert res_b2.is_error and "boolean" in res_b2.text
+
+    # R11: Byte-paginated list_files on 1,100 long-path files stays strictly under 100 KiB cap
+    many_dir = workdir / "many_files"
+    many_dir.mkdir()
+    for i in range(1100):
+        (many_dir / f"project_engineering_deliverable_sheet_{i:04d}_rev_final_checked.txt").write_text("ok")
+
+    res_p1 = asyncio.run(
+        execute_tool("list_files", {"path": "many_files", "max_entries": 1000}, ctx)
+    )
+    assert not res_p1.is_error
+    assert res_p1.metadata["truncated"] is True
+    next_cur = res_p1.metadata["next_cursor"]
+    assert isinstance(next_cur, int) and next_cur > 0
+
+    res_p2 = asyncio.run(
+        execute_tool(
+            "list_files",
+            {"path": "many_files", "max_entries": 1000, "cursor": next_cur},
+            ctx,
+        )
+    )
+    assert not res_p2.is_error
+    assert res_p2.metadata["count"] > 0
+
+
+def test_v3_worker_kill_on_cancel_and_redos_timeout(
+    env: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import aegis.tools.pdf_vision as pv_mod
+    from aegis.tool_worker import run_in_worker
+
+    _, ctx, workdir, scratch = env
+
+    # R3: Cancelling a blocked native/sleep task inside tool_worker MUST kill & reap in < 1.0 s!
+    async def _run_cancel_test() -> float:
+        task = asyncio.create_task(run_in_worker("time:sleep", 30.0, timeout_sec=30.0))
+        await asyncio.sleep(0.15)
+        t_cancel = time.monotonic()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        return time.monotonic() - t_cancel
+
+    cancel_dt = asyncio.run(_run_cancel_test())
+    assert cancel_dt < 1.0, f"Worker kill-on-cancel took {cancel_dt:.3f}s (must be < 1.0s)"
+
+    # Verify worker transparently respawns cleanly after SIGKILL
+    val = asyncio.run(run_in_worker("math:sqrt", 144.0, timeout_sec=10.0))
+    assert val == pytest.approx(12.0)
+
+    # R3: Exponential ReDoS regex inside inspect_pdf is terminated at worker timeout -> incomplete (not hang!)
+    redos_pdf = workdir / "redos.pdf"
+    doc = pymupdf.open()
+    pg = doc.new_page()
+    pg.insert_text((50, 50), "a" * 30 + "!", fontsize=11)
+    doc.save(str(redos_pdf))
+    doc.close()
+
+    monkeypatch.setattr(pv_mod, "_PDF_WORKER_TIMEOUT_SEC", 0.8)
+    t0 = time.monotonic()
+    res_redos = asyncio.run(
+        execute_tool(
+            "inspect_pdf",
+            {"path": "redos.pdf", "search_regex": r"(a+)+b"},
+            ctx,
+        )
+    )
+    dt_redos = time.monotonic() - t0
+    assert res_redos.is_error
+    assert dt_redos < 3.0
+    rdata = json.loads(res_redos.text)
+    assert rdata["status"] == "incomplete" and rdata["kind"] == "timeout"
+    assert list(scratch.iterdir()) == []
+
+
+def test_v3_ram_bombs_and_r13_office_pdf_hardening(env: Any) -> None:
+    _, ctx, workdir, scratch = env
+
+    # R6: Giant /UserUnit-scale PDF page (80,000 pt x 80,000 pt) MUST render safely (not 4.8 GB OOM!)
+    giant_pdf = workdir / "giant_sheet.pdf"
+    gdoc = pymupdf.open()
+    gpg = gdoc.new_page(width=14400, height=14400)  # 200 in x 200 in!
+    gpg.insert_text((100, 100), "HUGE ARCHITECTURAL SHEET", fontsize=48)
+    gdoc.save(str(giant_pdf))
+    gdoc.close()
+    res_giant = asyncio.run(
+        execute_tool("render_pdf_page", {"path": "giant_sheet.pdf", "page": 1, "dpi": 300}, ctx)
+    )
+    assert not res_giant.is_error and len(res_giant.images) == 1
+    gmeta = json.loads(res_giant.text)
+    assert gmeta["dpi_capped"] is True
+    assert max(gmeta["width"], gmeta["height"]) <= 1600
+    assert gmeta["bytes"] <= 900 * 1024
+
+    # R13: Capturing-group symbol_regex preserves full tokens (X-101, Y-101) + compact pipe spans + tile_index default grid
+    sym_pdf = workdir / "sym_groups.pdf"
+    sdoc = pymupdf.open()
+    spg = sdoc.new_page(width=612, height=792)
+    spg.insert_text((72, 72), "X-101  Y-101  X-101", fontsize=12)
+    sdoc.save(str(sym_pdf))
+    sdoc.close()
+    res_sym = asyncio.run(
+        execute_tool(
+            "extract_drawing_text",
+            {"path": "sym_groups.pdf", "page": 1, "symbol_regex": r"[XY]-(\d+)"},
+            ctx,
+        )
+    )
+    assert not res_sym.is_error
+    sdata = json.loads(res_sym.text)
+    assert sdata["symbol_counts"] == {"X-101": 2, "Y-101": 1}  # NOT merged into {"101": 3}!
+    assert sdata["spans_format"] == "x|y|font_pt|text"
+    assert isinstance(sdata["text_spans"][0], str)
+
+    res_tidx = asyncio.run(
+        execute_tool(
+            "extract_drawing_text",
+            {"path": "sym_groups.pdf", "page": 1, "tile_index": 2},  # no grid_rows/grid_cols!
+            ctx,
+        )
+    )
+    assert not res_tidx.is_error and len(res_tidx.images) == 1
+    assert json.loads(res_tidx.text)["attached_tile"]["tile_id"] == "R1C2"
+
+    # R6 + R13: Streaming OOXML audit_xlsx with real Chartsheet + comparator-based packed-row fix
+    cs_xlsx = workdir / "register_with_chart.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Register"
+    ws.append(["Req_ID", "Rule"])
+    # Single-constraint engineering description with "in" preposition & single "=" MUST NOT false-flag!
+    ws.append(["R1", "Deck 20 gage in roof, span 6.25 ft, D/240 = 0.31 in"])
+    ws.append(["R2", "=SUM(1,2)"])
+    wb.create_chartsheet("SummaryChart")
+    wb.save(str(cs_xlsx))
+    res_cs = asyncio.run(execute_tool("audit_xlsx", {"path": "register_with_chart.xlsx"}, ctx))
+    assert not res_cs.is_error
+    cs_data = json.loads(res_cs.text)
+    assert cs_data["sheet_count"] == 2
+    assert cs_data["total_packed_multi_limit_rows"] == 0
+    by_name = {s["name"]: s for s in cs_data["sheets"]}
+    assert by_name["SummaryChart"]["sheet_type"] == "chartsheet"
+    assert by_name["Register"]["formula_cells"] == 1
+
+    # R13: DOCX heading followed directly by table is NOT empty; footer TBD IS caught!
+    doc_tbl = workdir / "heading_table.docx"
+    d = docx.Document()
+    d.add_heading("1. Schedule Only Section", level=1)
+    tbl = d.add_table(rows=2, cols=2)
+    tbl.cell(0, 0).text = "Tag"
+    tbl.cell(0, 1).text = "Rating"
+    tbl.cell(1, 0).text = "P-1"
+    tbl.cell(1, 1).text = "100A"
+    d.sections[0].footer.paragraphs[0].text = "Drawing Status: TBD"
+    d.save(str(doc_tbl))
+    res_dtbl = asyncio.run(execute_tool("audit_docx", {"path": "heading_table.docx"}, ctx))
+    dtbl_data = json.loads(res_dtbl.text)
+    assert dtbl_data["empty_section_count"] == 0  # Table credited to Heading 1!
+    assert dtbl_data["placeholder_count"] == 1  # Footer TBD caught!
+
+    # R13: Empty ZIP -> fail; vector-only 1-page PDF in ZIP -> pass; JSON NaN in ZIP -> fail
+    empty_z = workdir / "empty.zip"
+    with zipfile.ZipFile(empty_z, "w"):
+        pass
+    assert json.loads(asyncio.run(execute_tool("audit_zip", {"path": "empty.zip"}, ctx)).text)["status"] == "fail"
+
+    vec_pdf = workdir / "vector_only.pdf"
+    vdoc = pymupdf.open()
+    vpg = vdoc.new_page(width=400, height=400)
+    vpg.draw_rect(pymupdf.Rect(50, 50, 350, 350))
+    vdoc.save(str(vec_pdf))
+    vdoc.close()
+    vec_z = workdir / "vec_and_nan.zip"
+    with zipfile.ZipFile(vec_z, "w") as zf:
+        zf.write(vec_pdf, arcname="drawing.pdf")
+        zf.writestr("bad.json", '{"val": NaN}')
+    vz = json.loads(asyncio.run(execute_tool("audit_zip", {"path": "vec_and_nan.zip"}, ctx)).text)
+    assert vz["inner_audits"]["drawing.pdf"]["status"] == "pass"
+    assert vz["inner_audits"]["bad.json"]["status"] == "fail"
+    assert vz["status"] == "fail"
+
+    # R13: SymPy empty solution returns status="fail"
+    res_incons = asyncio.run(
+        execute_tool("verify_units_math", {"equations": ["x = 1", "x = 2"]}, ctx)
+    )
+    inc_data = json.loads(res_incons.text)
+    assert inc_data["status"] == "fail"
+    assert inc_data["symbolic_solve"]["solution_count"] == 0
+    assert list(scratch.iterdir()) == []
+
+
+def test_v3_ifc_trianglebvh_diagonal_baseline_diff_and_nested_dxf(env: Any) -> None:
+    import numpy as np
+
+    _, ctx, workdir, scratch = env
+
+    # Helper to build an IFC4 with rotated or placed boxes
+    def _new_ifc_shell() -> tuple[Any, Any, Any]:
+        m = ifcopenshell.api.run("project.create_file", version="IFC4")
+        proj = ifcopenshell.api.run("root.create_entity", m, ifc_class="IfcProject", name="Hall")
+        ifcopenshell.api.run("unit.assign_unit", m, length={"is_metric": True, "raw": "METERS"})
+        mctx = ifcopenshell.api.run("context.add_context", m, context_type="Model")
+        bctx = ifcopenshell.api.run(
+            "context.add_context", m, context_type="Model", context_identifier="Body",
+            target_view="MODEL_VIEW", parent=mctx,
+        )
+        site = ifcopenshell.api.run("root.create_entity", m, ifc_class="IfcSite", name="S")
+        bldg = ifcopenshell.api.run("root.create_entity", m, ifc_class="IfcBuilding", name="B")
+        st = ifcopenshell.api.run("root.create_entity", m, ifc_class="IfcBuildingStorey", name="L1")
+        st.Elevation = 0.0
+        ifcopenshell.api.run("aggregate.assign_object", m, relating_object=proj, products=[site])
+        ifcopenshell.api.run("aggregate.assign_object", m, relating_object=site, products=[bldg])
+        ifcopenshell.api.run("aggregate.assign_object", m, relating_object=bldg, products=[st])
+        return m, st, bctx
+
+    # 1. Two 45-degree diagonal pipes whose AABBs overlap massively (> 1 m) yet 3D meshes are 300 mm apart!
+    m_diag, st_d, bctx_d = _new_ifc_shell()
+    for name, oy in (("DIAG-1", 0.0), ("DIAG-2", 0.55)):
+        el = _add_box_product(
+            m_diag, ifc_class="IfcPipeSegment", name=name, origin=(0.0, oy, 3.0),
+            size=(3.0, 0.15, 0.15), storey=st_d, body_ctx=bctx_d,
+            pset_name="Pset_DCM_Routing", pset_props={"Service": "CHW"},
+        )
+        c45 = math.cos(math.pi / 4.0)
+        s45 = math.sin(math.pi / 4.0)
+        rot = np.array(
+            [[c45, -s45, 0.0, 0.0], [s45, c45, 0.0, oy], [0.0, 0.0, 1.0, 3.0], [0.0, 0.0, 0.0, 1.0]],
+            dtype=float,
+        )
+        ifcopenshell.api.run("geometry.edit_object_placement", m_diag, product=el, matrix=rot)
+    m_diag.write(str(workdir / "diagonal_clear.ifc"))
+
+    res_diag = asyncio.run(execute_tool("audit_ifc", {"path": "diagonal_clear.ifc"}, ctx))
+    assert not res_diag.is_error
+    dd = json.loads(res_diag.text)
+    assert dd["clashes"]["engine"] == "opencascade.trianglebvh"
+    assert dd["clashes"]["authority"] == "task_container_ifcclash"
+    assert dd["clashes"]["total_clashes"] == 0
+    assert dd["verdicts"]["mesh_contacts"] == "PASS"
+    assert dd["status"] == "pass"
+
+    # 2. baseline_path diff: pre-existing RACK-1 on Floor ignored; newly shifted RACK-2 on Floor FAILS!
+    m_base, st_b, bctx_b = _new_ifc_shell()
+    floor_b = _add_box_product(m_base, ifc_class="IfcSlab", name="AccessFloor", origin=(0.0, 0.0, -0.2), size=(10.0, 10.0, 0.2), storey=st_b, body_ctx=bctx_b)
+    rack1_b = _add_box_product(m_base, ifc_class="IfcFurniture", name="RACK-1", origin=(1.0, 1.0, 0.0), size=(0.6, 1.0, 2.0), storey=st_b, body_ctx=bctx_b)
+    rack2_b = _add_box_product(m_base, ifc_class="IfcFurniture", name="RACK-2", origin=(4.0, 1.0, 0.010), size=(0.6, 1.0, 2.0), storey=st_b, body_ctx=bctx_b)
+    m_base.write(str(workdir / "baseline.ifc"))
+
+    m_cand = ifcopenshell.open(str(workdir / "baseline.ifc"))
+    r2_cand = next(el for el in m_cand.by_type("IfcFurniture") if el.Name == "RACK-2")
+    mat_drop = np.eye(4, dtype=float)
+    mat_drop[0, 3], mat_drop[1, 3], mat_drop[2, 3] = 4.0, 1.0, 0.0  # dropped onto floor slab (0.000 mm touch!)
+    ifcopenshell.api.run("geometry.edit_object_placement", m_cand, product=r2_cand, matrix=mat_drop)
+    m_cand.write(str(workdir / "candidate.ifc"))
+
+    res_diff = asyncio.run(
+        execute_tool("audit_ifc", {"path": "candidate.ifc", "baseline_path": "baseline.ifc"}, ctx)
+    )
+    assert not res_diff.is_error
+    df = json.loads(res_diff.text)
+    assert df["clashes"]["baseline_diff_active"] is True
+    assert df["clashes"]["pre_existing_baseline_contacts_ignored"] >= 1
+    assert df["clashes"]["new_non_mep_contact_count"] == 1
+    assert df["verdicts"]["mesh_contacts"] == "FAIL"
+    assert df["status"] == "fail"
+    new_names = {df["clashes"]["new_introduced_contacts"][0]["a"]["name"], df["clashes"]["new_introduced_contacts"][0]["b"]["name"]}
+    assert new_names == {"RACK-2", "AccessFloor"}
+    del floor_b, rack1_b, rack2_b
+
+    # 3. R13: Nested DXF block inserts counted recursively (3 BAY x 2 RACK = 6 RACK) + cycle guard!
+    nested_dxf = workdir / "nested_blocks.dxf"
+    ndoc = ezdxf.new("R2018")
+    b_rack = ndoc.blocks.new(name="RACK_UNIT")
+    b_rack.add_lwpolyline([(0, 0), (1, 0), (1, 1), (0, 1)], close=True)
+    b_bay = ndoc.blocks.new(name="RACK_BAY")
+    b_bay.add_blockref("RACK_UNIT", (0, 0))
+    b_bay.add_blockref("RACK_UNIT", (2, 0))
+    for i in range(3):
+        ndoc.modelspace().add_blockref("RACK_BAY", (i * 10, 0))
+    ndoc.saveas(str(nested_dxf))
+    res_ndxf = asyncio.run(execute_tool("audit_dxf", {"path": "nested_blocks.dxf"}, ctx))
+    assert not res_ndxf.is_error
+    nd = json.loads(res_ndxf.text)
+    by_blk = {b["name"]: b for b in nd["blocks"]}
+    assert by_blk["RACK_BAY"]["insert_count"] == 3
+    assert by_blk["RACK_UNIT"]["insert_count"] == 6
+    assert by_blk["RACK_UNIT"]["nested_insert_count"] == 6
+    assert list(scratch.iterdir()) == []
+
+
+def test_v3_register_audit_and_tables_reconcile_end_to_end(env: Any) -> None:
+    _, ctx, workdir, scratch = env
+
+    # 1. audit_constraint_register over WS MockTaskSession
+    (workdir / "project/criteria").mkdir(parents=True)
+    (workdir / "project/archive").mkdir(parents=True)
+    (workdir / "project/criteria/EOR-50_Criteria_Rev2.pdf").write_bytes(b"%PDF-1.4")
+    (workdir / "project/criteria/UNCITED-99_Geotech_Report.pdf").write_bytes(b"%PDF-1.4")
+    (workdir / "project/archive/EOR-50_Criteria_Rev1_SUPERSEDED.pdf").write_bytes(b"%PDF-1.4")
+
+    reg = workdir / "constraint_register.csv"
+    reg.write_text(
+        "document,clause,value\n"
+        "EOR-50 Rev 2,Sec 3.1,Max drift <= 0.40 in\n"
+        "EOR-50 Rev 2,Sec 4.2,Min f'c = 4500 psi\n"
+        "EOR-50 Rev 1,Sec 1.0,Legacy load = 20 psf\n",
+        encoding="utf-8",
+    )
+    res_reg = asyncio.run(
+        execute_tool(
+            "audit_constraint_register",
+            {"path": "constraint_register.csv", "max_rows": 2},
+            ctx,
+        )
+    )
+    assert not res_reg.is_error
+    rd = json.loads(res_reg.text)
+    assert rd["status"] == "fail"
+    assert rd["row_summary"]["exceeds_max_rows"] is True
+    assert rd["document_coverage"]["superseded_citation_count"] == 1
+    assert [u["path"] for u in rd["document_coverage"]["uncovered_governing_docs"]] == [
+        "project/criteria/UNCITED-99_Geotech_Report.pdf"
+    ]
+
+    # 2. audit_tables_reconcile catching E-10 BOM anchor doubling + missing pair + line arithmetic
+    pkg = workdir / "deliverables.zip"
+    with zipfile.ZipFile(pkg, "w") as zf:
+        zf.writestr(
+            "locations.csv",
+            "sheet,type_mark,condition,count\n"
+            "E-1,R2,DRY-STUD,6\n"
+            "E-2,J1,DAMP,2\n",
+        )
+        zf.writestr(
+            "bom.csv",
+            "line_item,for_type_mark,condition,quantity,unit_price,extended_price\n"
+            "BOX-2G,R2,DRY-STUD,12,2.50,30.00\n",
+        )
+    res_rec = asyncio.run(
+        execute_tool("audit_tables_reconcile", {"paths": ["deliverables.zip"]}, ctx)
+    )
+    assert not res_rec.is_error
+    rc = json.loads(res_rec.text)
+    assert rc["status"] == "fail"
+    assert rc["cross_table"]["bom_anchor_mismatch_count"] == 1
+    assert rc["cross_table"]["key_set_mismatch_count"] >= 1
+
+    # 3. Verify reconcile_audit bounded ZIP cap skips oversized CSV member cleanly with warn
+    import aegis.tools.reconcile_audit as rec_mod
+
+    huge_csv_zip = workdir / "capped_tables.zip"
+    with zipfile.ZipFile(huge_csv_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("small.csv", "id,qty\nA,1\nB,2\n")
+        zf.writestr("oversized.csv", "id,qty\n" + ("X,1\n" * 5000))
+    orig_cap = rec_mod._MAX_RECONCILE_MEMBER_BYTES
+    try:
+        rec_mod._MAX_RECONCILE_MEMBER_BYTES = 1024
+        rc_cap = rec_mod.audit_tables_reconcile_local(str(huge_csv_zip))
+    finally:
+        rec_mod._MAX_RECONCILE_MEMBER_BYTES = orig_cap
+    assert rc_cap["status"] == "warn"
+    assert rc_cap["skipped_over_budget_files"] == ["oversized.csv"]
+    assert rc_cap["sources"] == ["small.csv"]
+    assert list(scratch.iterdir()) == []
+
+
+def test_v3_ifc_task_container_ifcclash_authority_floor_cutouts_and_fallback(
+    env: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#269 calibration: authoritative in-container ifcclash-default verdict."""
+    import aegis.tools.cad_bim as cad_mod
+
+    session, ctx, workdir, scratch = env
+    m = ifcopenshell.api.run("project.create_file", version="IFC4")
+    proj = ifcopenshell.api.run("root.create_entity", m, ifc_class="IfcProject", name="Hall")
+    ifcopenshell.api.run("unit.assign_unit", m, length={"is_metric": True, "raw": "METERS"})
+    mctx = ifcopenshell.api.run("context.add_context", m, context_type="Model")
+    bctx = ifcopenshell.api.run(
+        "context.add_context", m, context_type="Model", context_identifier="Body",
+        target_view="MODEL_VIEW", parent=mctx,
+    )
+    site = ifcopenshell.api.run("root.create_entity", m, ifc_class="IfcSite", name="S")
+    bldg = ifcopenshell.api.run("root.create_entity", m, ifc_class="IfcBuilding", name="B")
+    st = ifcopenshell.api.run("root.create_entity", m, ifc_class="IfcBuildingStorey", name="L1")
+    st.Elevation = 0.0
+    ifcopenshell.api.run("aggregate.assign_object", m, relating_object=proj, products=[site])
+    ifcopenshell.api.run("aggregate.assign_object", m, relating_object=site, products=[bldg])
+    ifcopenshell.api.run("aggregate.assign_object", m, relating_object=bldg, products=[st])
+
+    floor = _add_box_product(
+        m, ifc_class="IfcCovering", name="ACCESS FLOOR PANELS", origin=(0.0, 0.0, 0.57),
+        size=(10.0, 10.0, 0.03), storey=st, body_ctx=bctx,
+    )
+    floor.PredefinedType = "FLOORING"
+    # Vertical CHW riser passing through the access floor -> floor cut-out (excused, never a clash)
+    _add_box_product(
+        m, ifc_class="IfcPipeSegment", name="CHW-RISER-1", origin=(2.0, 2.0, 0.0),
+        size=(0.15, 0.15, 3.0), storey=st, body_ctx=bctx,
+        pset_name="Pset_DCM_Routing", pset_props={"Service": "CHW"},
+    )
+    # Rack sunk 10 mm into the access floor -> exact-box interpenetration > 2 mm (hard clash!)
+    _add_box_product(
+        m, ifc_class="IfcFurniture", name="RACK-A01", origin=(5.0, 5.0, 0.59),
+        size=(0.6, 1.2, 2.0), storey=st, body_ctx=bctx,
+    )
+    # Two consecutive same-service tray segments butted flush -> advisory only
+    for name, ox in (("CT-1-01", 0.0), ("CT-1-02", 3.0)):
+        _add_box_product(
+            m, ifc_class="IfcCableCarrierSegment", name=name, origin=(ox, 8.0, 3.0),
+            size=(3.0, 0.3, 0.1), storey=st, body_ctx=bctx,
+            pset_name="Pset_DCM_Routing", pset_props={"Service": "DATA"},
+        )
+    m.write(str(workdir / "floor_cutouts.ifc"))
+
+    session.exec_calls.clear()
+    res = asyncio.run(execute_tool("audit_ifc", {"path": "floor_cutouts.ifc"}, ctx))
+    assert not res.is_error
+    d = json.loads(res.text)
+    cl = d["clashes"]
+    assert cl["authority"] == "task_container_ifcclash"
+    assert cl["container_check"]["excused_floor_penetrations"] >= 1
+    assert cl["excused_floor_penetration_count"] >= 1
+    hard_names = [{p["a"]["name"], p["b"]["name"]} for p in cl["container_hard_clashes"]]
+    assert hard_names == [{"RACK-A01", "ACCESS FLOOR PANELS"}]
+    assert cl["total_clashes"] == 1
+    assert d["verdicts"]["mesh_contacts"] == "FAIL"
+    assert d["status"] == "fail"
+    # The ifcclash script ran in the TASK container (exec) and cleaned up its temp file
+    assert any("_ifcclash_" in cmd for cmd, _ in session.exec_calls)
+    assert not list(Path("/tmp").glob(".aegis_ifcclash_*.py"))
+
+    # Fallback (task image without ifcopenshell / script unavailable) -> serve-side policy,
+    # where floor cut-outs stay excused and same-service flush joints stay advisory.
+    monkeypatch.setattr(cad_mod, "_CONTAINER_CLASH_SCRIPT_PATH", Path("/nonexistent/aegis_check.py"))
+    res_fb = asyncio.run(execute_tool("audit_ifc", {"path": "floor_cutouts.ifc"}, ctx))
+    fb = json.loads(res_fb.text)
+    assert fb["clashes"]["authority"] == "serve_trianglebvh_fallback"
+    assert fb["clashes"]["excused_floor_penetration_count"] >= 1
+    assert fb["clashes"]["mep_coplanar_touch_count"] == 0
+    assert fb["clashes"]["hard_clash_count"] == 1  # rack sunk 10 mm into floor
+    assert fb["status"] == "fail"
+    assert list(scratch.iterdir()) == []
+
+
+def test_v3_tool_worker_cwd_isolation_from_stale_aegis_package(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#269: a stale `aegis/` package in the caller's cwd must never shadow the worker module."""
+    from aegis.tool_worker import run_in_worker, shutdown_tool_worker
+
+    stale = tmp_path / "stale_cwd"
+    (stale / "aegis").mkdir(parents=True)
+    (stale / "aegis" / "__init__.py").write_text("# stale package without tool_worker\n")
+    monkeypatch.chdir(stale)
+    shutdown_tool_worker()  # force a fresh spawn from the stale cwd
+    try:
+        assert asyncio.run(run_in_worker("math:sqrt", 81.0, timeout_sec=20.0)) == pytest.approx(9.0)
+    finally:
+        shutdown_tool_worker()
