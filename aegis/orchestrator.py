@@ -40,11 +40,18 @@ MAX_LENGTH_STEPDOWNS = 3
 MAX_DELIVERABLE_GUARD_RETRIES = 2
 MAX_INTAKE_TURNS = 14
 MAX_VERIFIER_TURNS = 10
+HARD_WRAPUP_LEAD_TURNS = 15
 MIN_VERIFIER_TIME_SEC = 180.0
 MIN_VERIFIER_SHARE = 0.15
 EARLY_CHECKPOINT_ELAPSED_SHARE = 0.25
 EARLY_CHECKPOINT_MAX_ELAPSED_SEC = 35 * 60.0
 EARLY_CHECKPOINT_TURN = 40
+# Escalating repeating checkpoint milestones: (milestone_id, turn_threshold, elapsed_share, max_elapsed_sec)
+CHECKPOINT_MILESTONES: tuple[tuple[int, int, float, float], ...] = (
+    (1, 40, 0.25, 35 * 60.0),
+    (2, 85, 0.50, 70 * 60.0),
+    (3, 125, 0.70, 105 * 60.0),
+)
 THINKING_RECOVERY_IMAGE_CAP_BYTES = 2 * 1024 * 1024  # 2 MiB
 SUBSTANTIAL_SUMMARY_CHARS = 200
 
@@ -106,8 +113,9 @@ Do NOT create or modify any files.
 {mcp_section}
 
 ### Adversarial Audit Checklist (Strict Priority Order)
-1. **Deliverable Paths, Schemas, Formula Health & Sub-mm Geometry/IFC Clashes**:
+1. **Deliverable Paths, Schemas, Formula Health, Cross-File Reconciliation & Sub-mm Geometry/IFC Clashes**:
    - Verify every required file path exists, is non-empty, and matches exact naming/schema (`audit_zip` for ZIPs — zero-byte files, symlinks, missing members; `audit_xlsx` — zero `#REF!`/`#DIV/0!`/`#VALUE!`/`#NAME?`/`#N/A` errors, live formulas intact; `audit_docx`; `audit_dxf`).
+   - **Cross-File Reconciliation & Spec Legality**: Cross-reconcile item/mark/condition counts, totals, and material/assembly classifications across ALL related CSV/XLSX/MD deliverables (e.g., BOM vs locations vs takeoff/schedules) and verify every assigned assembly/material against governing specification legality tables.
    - For IFC/MEP deliverables, run `audit_ifc` and verify schema validity, exact `Pset_*` names/values, elevation/headroom clearances, connectivity, and **ZERO clashes AND ZERO sub-mm (`>= 0.1 mm`) solid overlaps** (reject any artificial joint "engage" overlap offsets!).
 2. **Operating-Stage & Construction-Stage Transitions**:
    - Independently verify ALL governing stages — erection vs service, bypassed vs online equipment at turnover/commissioning, drained vs undrained, groundwater/buoyancy/submerged-unit-weight bearing & uplift corrections (ensuring reported allowable capacities never exceed groundwater-corrected values and every adopted governing parameter is explicitly cited & justified in `design_basis.md`), and gravity vs combined lateral/wind/seismic.
@@ -212,6 +220,8 @@ class AegisOrchestrator:
         compact_at_tokens=cfg.compact_at_tokens,
         ledger=self.ledger,
     )
+    # Compaction-proof checkpoint milestone tracking (persists outside `messages`)
+    self._checkpoint_milestones_fired: set[int] = set()
 
   def _tools_for(self, *, read_only: bool) -> list[dict[str, Any]]:
     base = get_tool_definitions(
@@ -244,20 +254,88 @@ class AegisOrchestrator:
     except Exception:  # pylint: disable=broad-exception-caught
       return "", 0, set()
 
+  def _milestone_reached(
+      self,
+      turns: int,
+      left: float | None,
+      turn_threshold: int,
+      elapsed_share: float,
+      max_elapsed_sec: float,
+  ) -> bool:
+    if turns >= turn_threshold:
+      return True
+    if (
+        left is not None
+        and self.total_time is not None
+        and self.total_time >= 600.0
+    ):
+      elapsed = self.total_time - left
+      threshold_sec = min(max_elapsed_sec, self.total_time * elapsed_share)
+      return elapsed >= threshold_sec
+    return False
+
   def _should_trigger_checkpoint(
       self, turns: int, left: float | None
   ) -> bool:
-    """True when wall-clock (`min(35m, 25% total)`) OR turn 40 is reached."""
-    if turns >= EARLY_CHECKPOINT_TURN:
-      return True
-    if left is not None and self.total_time is not None and self.total_time >= 600.0:
-      elapsed = self.total_time - left
-      threshold_sec = min(
-          EARLY_CHECKPOINT_MAX_ELAPSED_SEC,
-          self.total_time * EARLY_CHECKPOINT_ELAPSED_SHARE,
+    """True when Milestone 1 (`min(35m, 25% total)` OR turn 40) is reached."""
+    _, t_thr, share, max_sec = CHECKPOINT_MILESTONES[0]
+    return self._milestone_reached(turns, left, t_thr, share, max_sec)
+
+  def _next_checkpoint_nudge(
+      self,
+      turns: int,
+      left: float | None,
+      wrote_deliverable: bool,
+  ) -> tuple[int, str] | None:
+    """Returns next escalating checkpoint `(milestone_id, nudge_text)` if due.
+
+    Tracked on `self._checkpoint_milestones_fired` outside `messages` so
+    Stage-2 compaction NEVER forgets or silences escalating checkpoints.
+    """
+    for mid, t_thr, share, max_sec in CHECKPOINT_MILESTONES:
+      if mid in self._checkpoint_milestones_fired:
+        continue
+      if not self._milestone_reached(turns, left, t_thr, share, max_sec):
+        continue
+      self._checkpoint_milestones_fired.add(mid)
+      if mid == 1:
+        if wrote_deliverable:
+          return None
+        return (
+            mid,
+            "[EARLY CHECKPOINT 1/3 (turn 40 / 25% budget)]: Write and validate "
+            "a complete, valid v1 of EVERY required deliverable (files, ZIP, "
+            "scripts, live-app updates) NOW before further optimization!",
+        )
+      if mid == 2:
+        if not wrote_deliverable:
+          return (
+              mid,
+              "[ESCALATED CHECKPOINT 2/3 (turn 85 / 50% budget) — NO DELIVERABLE "
+              "WRITTEN YET]: Stop exploratory inspection/cropping immediately "
+              "and write + audit a complete v1 of EVERY required deliverable NOW!",
+          )
+        return (
+            mid,
+            "[CHECKPOINT 2/3 (turn 85 / 50% budget)]: Lock in current verified "
+            "deliverables on disk, cross-reconcile all related CSV/XLSX/MD "
+            "counts and totals, and run deterministic `audit_*` checks.",
+        )
+      # Milestone 3 (turn 125 / 70% budget)
+      if not wrote_deliverable:
+        return (
+            mid,
+            "[URGENT CHECKPOINT 3/3 (turn 125 / 70% budget) — DELIVERABLES "
+            "STILL MISSING]: Immediately package EVERY required deliverable on "
+            "disk, run `audit_*`, and prepare for Phase-3 Verification!",
+        )
+      return (
+          mid,
+          "[CHECKPOINT 3/3 (turn 125 / 70% budget)]: Finalize and package ALL "
+          "required deliverables, run final `audit_*` + cross-file "
+          "reconciliation, and wrap up cleanly for Phase-3 Verification.",
       )
-      return elapsed >= threshold_sec
-    return False
+    return None
 
   async def _dispatch_tool(
       self,
@@ -308,12 +386,14 @@ class AegisOrchestrator:
       enable_checkpoint_nudge: bool = False,
       require_deliverable: bool = False,
       initial_files: set[str] | None = None,
+      soft_input_tokens: int | None = None,
+      hard_input_tokens: int | None = None,
   ) -> ConversationResult:
-    """Runs a streaming tool-calling conversation loop with compaction, length recovery & guards."""
+    """Runs a streaming tool-calling conversation loop with compaction, length recovery & Pareto watchdogs."""
     nudges = 0
     head = ""
     turns = 0
-    checkpoint_sent = False
+    hard_wrapup_sent = False
     current_effort = effort
     length_stepdowns = 0
     wrote_deliverable = False
@@ -358,6 +438,29 @@ class AegisOrchestrator:
         )
         return ConversationResult(text=text, turns=turns, hit_deadline=True)
 
+      # Hard cumulative input-token watchdog (prevents runaway spend on any model)
+      if (
+          hard_input_tokens is not None
+          and self.telemetry.input_tokens >= hard_input_tokens
+      ):
+        await self.session.log(
+            f"aegis[{phase}]: cumulative input tokens"
+            f" ({self.telemetry.input_tokens:,}) reached hard cap"
+            f" ({hard_input_tokens:,}); wrapping up cleanly"
+        )
+        text = await self._wrap_up(
+            messages=messages,
+            tools=tools,
+            phase=phase,
+            effort=current_effort,
+            reason=(
+                f"Input-token budget ({hard_input_tokens:,} tokens) reached for"
+                f" {phase}."
+            ),
+            update_final=update_final,
+        )
+        return ConversationResult(text=text, turns=turns, hit_deadline=True)
+
       if max_turns is not None and turns >= max_turns:
         text = await self._wrap_up(
             messages=messages,
@@ -369,24 +472,60 @@ class AegisOrchestrator:
         )
         return ConversationResult(text=text, turns=turns, hit_deadline=False)
 
-      # Check wall-clock + turn-based early checkpoint at turn boundaries too
-      if (
-          enable_checkpoint_nudge
-          and not checkpoint_sent
-          and self._should_trigger_checkpoint(turns, left)
-      ):
-        checkpoint_sent = True
-        nudge_txt = (
-            "[EARLY CHECKPOINT: Write and validate a complete, valid v1 of "
-            "EVERY required deliverable (files, ZIP, scripts, live-app "
-            "updates) NOW before further optimization!]"
+      # Mandatory [HARD WRAP-UP] directive when approaching max_turns OR soft token cap
+      turns_near_cap = (
+          max_turns is not None
+          and max_turns > HARD_WRAPUP_LEAD_TURNS
+          and turns >= max_turns - HARD_WRAPUP_LEAD_TURNS
+      )
+      tokens_near_cap = (
+          soft_input_tokens is not None
+          and self.telemetry.input_tokens >= soft_input_tokens
+      )
+      if not hard_wrapup_sent and (turns_near_cap or tokens_near_cap):
+        hard_wrapup_sent = True
+        trigger = (
+            f"turn {turns}/{max_turns}"
+            if turns_near_cap
+            else f"{self.telemetry.input_tokens:,}/{soft_input_tokens:,} input tokens"
+        )
+        await self.session.log(
+            f"aegis[{phase}]: firing [HARD WRAP-UP] directive ({trigger})"
+        )
+        missing_note = (
+            " DELIVERABLES ARE STILL MISSING ON DISK — package them IMMEDIATELY!"
+            if (require_deliverable and not wrote_deliverable)
+            else ""
+        )
+        wrap_directive = (
+            f"[HARD WRAP-UP ({trigger})]: Stop exploratory reading, cropping, "
+            f"and incremental iteration IMMEDIATELY.{missing_note} Write and "
+            "cross-reconcile ALL required deliverables on disk, run "
+            "deterministic `audit_*` checks, and output your complete final "
+            "summary so Phase-3 Verification can run cleanly."
         )
         if messages and messages[-1].get("role") == "tool" and isinstance(
             messages[-1].get("content"), str
         ):
-          messages[-1]["content"] += f"\n{nudge_txt}"
+          messages[-1]["content"] += f"\n{wrap_directive}"
         else:
-          _append_user_message(messages, nudge_txt)
+          _append_user_message(messages, wrap_directive)
+
+      # Check compaction-proof escalating checkpoints at turn boundaries too
+      if enable_checkpoint_nudge and not hard_wrapup_sent:
+        cp = self._next_checkpoint_nudge(turns, left, wrote_deliverable)
+        if cp is not None:
+          mid, nudge_txt = cp
+          await self.session.log(
+              f"aegis[{phase}]: firing checkpoint milestone {mid}/3"
+              f" (turn={turns}, wrote={wrote_deliverable})"
+          )
+          if messages and messages[-1].get("role") == "tool" and isinstance(
+              messages[-1].get("content"), str
+          ):
+            messages[-1]["content"] += f"\n{nudge_txt}"
+          else:
+            _append_user_message(messages, nudge_txt)
 
       # Enforce total base64 image byte cap before every request
       self.context.enforce_image_byte_budget(messages)
@@ -579,7 +718,7 @@ class AegisOrchestrator:
             wrote_deliverable = True
         call_results.append((call["id"], res))
 
-      # Time & wall-clock/turn early-checkpoint footer
+      # Time & compaction-proof escalating checkpoint footer
       footer_parts: list[str] = []
       left = self.session.time_left()
       if left is not None:
@@ -588,17 +727,15 @@ class AegisOrchestrator:
             f"[Time: {int(left // 60)}m total left, {int(phase_left // 60)}m"
             f" left in {phase}]"
         )
-      if (
-          enable_checkpoint_nudge
-          and not checkpoint_sent
-          and self._should_trigger_checkpoint(turns, left)
-      ):
-        checkpoint_sent = True
-        footer_parts.append(
-            "[EARLY CHECKPOINT: Write and validate a complete, valid v1 of "
-            "EVERY required deliverable (files, ZIP, scripts, live-app "
-            "updates) NOW before further optimization!]"
-        )
+      if enable_checkpoint_nudge and not hard_wrapup_sent:
+        cp = self._next_checkpoint_nudge(turns, left, wrote_deliverable)
+        if cp is not None:
+          mid, nudge_txt = cp
+          await self.session.log(
+              f"aegis[{phase}]: firing checkpoint milestone {mid}/3"
+              f" (turn={turns}, wrote={wrote_deliverable})"
+          )
+          footer_parts.append(nudge_txt)
 
       append_tool_results(
           messages,
@@ -868,10 +1005,13 @@ class AegisOrchestrator:
         effort=solve_effort,
         read_only=False,
         stop_at_remaining=verifier_reserve,
+        max_turns=self.cfg.max_solve_turns,
         update_final=True,
         enable_checkpoint_nudge=True,
         require_deliverable=True,
         initial_files=initial_files,
+        soft_input_tokens=self.cfg.solve_soft_input_tokens,
+        hard_input_tokens=self.cfg.solve_hard_input_tokens,
     )
     summary = worker_res.text or self.session.final_message
 
@@ -976,6 +1116,7 @@ class AegisOrchestrator:
             effort=solve_effort,
             read_only=False,
             stop_at_remaining=self.finish_margin,
+            max_turns=self.cfg.max_fix_turns,
             update_final=True,
             enable_checkpoint_nudge=False,
         )

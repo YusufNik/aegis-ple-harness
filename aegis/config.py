@@ -319,6 +319,10 @@ class HarnessConfig:
   compact_at_tokens: int = 160_000
   finish_margin_sec: float = 180.0
   max_fix_rounds: int = 1
+  max_solve_turns: int = 160
+  max_fix_turns: int = 40
+  solve_soft_input_tokens: int = 20_000_000
+  solve_hard_input_tokens: int = 28_000_000
   mcp_direct_max_tools: int = 64
   mcp_direct_max_bytes: int = 25_000
   reasoning_effort_override: str | None = None
@@ -390,6 +394,14 @@ class HarnessConfig:
         compact_at_tokens=max(16_000, compact_at),
         finish_margin_sec=max(15.0, get_float("AEGIS_FINISH_MARGIN_SEC", 180.0)),
         max_fix_rounds=max(0, get_int("AEGIS_MAX_FIX_ROUNDS", 1)),
+        max_solve_turns=max(10, get_int("AEGIS_MAX_SOLVE_TURNS", 160)),
+        max_fix_turns=max(5, get_int("AEGIS_MAX_FIX_TURNS", 40)),
+        solve_soft_input_tokens=max(
+            100_000, get_int("AEGIS_SOLVE_SOFT_INPUT_TOKENS", 20_000_000)
+        ),
+        solve_hard_input_tokens=max(
+            200_000, get_int("AEGIS_SOLVE_HARD_INPUT_TOKENS", 28_000_000)
+        ),
         mcp_direct_max_tools=max(1, get_int("AEGIS_MCP_DIRECT_MAX_TOOLS", 64)),
         mcp_direct_max_bytes=max(
             1000, get_int("AEGIS_MCP_DIRECT_MAX_BYTES", 25_000)
@@ -485,6 +497,10 @@ class TokenTelemetry:
     self.spec = spec
     self.by_phase: dict[str, PhaseUsage] = {}
     self.total = PhaseUsage()
+
+  @property
+  def input_tokens(self) -> int:
+    return self.total.input_tokens
 
   def record(
       self,

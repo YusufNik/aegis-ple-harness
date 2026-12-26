@@ -1429,6 +1429,172 @@ def test_v23_claude_thinking_signature_stripping_on_trim_prune_and_400_remedy() 
   asyncio.run(_test_400_sig())
 
 
+def test_v24_pareto_watchdog_turn_caps_token_budget_checkpoints_and_reconciliation() -> None:
+  """Verifies v2.4 turn caps, soft/hard token watchdogs, compaction-proof checkpoints & verifier reconciliation."""
+  # 1. Config defaults & Cross-File Reconciliation prompt guard
+  cfg_def = HarnessConfig.from_env({"MODEL_NAME": "gemini-4-neon"})
+  assert cfg_def.max_solve_turns == 160
+  assert cfg_def.max_fix_turns == 40
+  assert cfg_def.solve_soft_input_tokens == 20_000_000
+  assert cfg_def.solve_hard_input_tokens == 28_000_000
+  assert "cross-reconcile" in VERIFIER_SYSTEM_PROMPT.lower()
+  assert "legality tables" in VERIFIER_SYSTEM_PROMPT.lower()
+
+  # 2. Compaction-proof 3 escalating checkpoints survive Stage-2 message replacement
+  async def _test_checkpoints() -> None:
+    sess = FakeSession(
+        instruction="Complex takeoff task " + ("details " * 40),
+        time_left_sec=21_600.0,
+    )
+    orch = AegisOrchestrator(sess, cfg_def)
+    try:
+      assert orch._next_checkpoint_nudge(turns=20, left=21_000.0, wrote_deliverable=False) is None
+      cp1 = orch._next_checkpoint_nudge(turns=40, left=20_000.0, wrote_deliverable=False)
+      assert cp1 is not None and cp1[0] == 1 and "1/3" in cp1[1]
+      # Duplicate at turn 41 does not re-fire milestone 1
+      assert orch._next_checkpoint_nudge(turns=41, left=19_900.0, wrote_deliverable=False) is None
+      # Simulate Stage-2 compaction wiping messages — orchestrator state preserves milestone 1 and fires 2 & 3!
+      cp2 = orch._next_checkpoint_nudge(turns=85, left=19_000.0, wrote_deliverable=False)
+      assert cp2 is not None and cp2[0] == 2 and "2/3" in cp2[1]
+      cp3 = orch._next_checkpoint_nudge(turns=125, left=18_000.0, wrote_deliverable=True)
+      assert cp3 is not None and cp3[0] == 3 and "3/3" in cp3[1]
+      assert orch._checkpoint_milestones_fired == {1, 2, 3}
+    finally:
+      await orch.llm.aclose()
+
+  asyncio.run(_test_checkpoints())
+
+  # 3. max_solve_turns soft [HARD WRAP-UP] at max_solve_turns - 15 AND hard stop handing off to Verifier!
+  async def _test_turn_cap() -> None:
+    cfg_turns = HarnessConfig.from_env({
+        "MODEL_NAME": "gemini-4-neon",
+        "MODEL_BASE_URL": "http://mock.local/v1",
+        "MODEL_API_KEY": "test-proxy-token",
+        "AEGIS_MAX_SOLVE_TURNS": "17",  # soft wrap-up at turn 2 (17 - 15), hard stop at turn 17
+        "AEGIS_MAX_FIX_ROUNDS": "1",
+        "AEGIS_ENABLE_VERIFIER": "1",
+    })
+    assert cfg_turns.max_solve_turns == 17
+    seen_reqs: list[dict[str, Any]] = []
+    call_idx = {"n": 0}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+      body = json.loads(req.content.decode())
+      seen_reqs.append(body)
+      call_idx["n"] += 1
+      n = call_idx["n"]
+      if n == 1:
+        # Phase 1 Intake
+        delta, finish = {"content": "Plan: deliver /app/out.txt"}, "stop"
+      elif 2 <= n <= 18:
+        # 17 consecutive Solve tool calls (hits soft wrap-up at turn 2, hard cap at turn 17!)
+        delta = {
+            "tool_calls": [{
+                "index": 0,
+                "id": f"tc_{n}",
+                "type": "function",
+                "function": {
+                    "name": "write_file",
+                    "arguments": json.dumps({"path": "/app/out.txt", "content": f"v{n}"}),
+                },
+            }]
+        }
+        finish = "tool_calls"
+      elif n == 19:
+        # Solve _wrap_up (tool_choice == "none")
+        assert body.get("tool_choice") == "none"
+        delta, finish = {"content": "Wrapped up at turn cap with /app/out.txt."}, "stop"
+      else:
+        # Phase 3 Verifier receives handoff and passes!
+        delta, finish = {"content": "PASS"}, "stop"
+      sse = (
+          f"data: {json.dumps({'choices': [{'delta': delta, 'finish_reason': finish}], 'usage': {'prompt_tokens': 100, 'completion_tokens': 10}})}\n\n"
+          "data: [DONE]\n\n"
+      )
+      return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse.encode())
+
+    sess = FakeSession(
+        instruction="Design structural system and deliver /app/out.txt " + ("spec " * 40),
+        time_left_sec=3600.0,
+    )
+    llm = LLMClient(cfg_turns, transport=httpx.MockTransport(handler))
+    orch = AegisOrchestrator(sess, cfg_turns, llm=llm)
+    final = await orch.run()
+    await llm.aclose()
+
+    assert "Wrapped up at turn cap" in final
+    # Soft [HARD WRAP-UP] appeared at solve turn 2 (request index 3: Intake=0, Solve t0=1, t1=2, t2=3)
+    assert "[HARD WRAP-UP" in json.dumps(seen_reqs[3]["messages"])
+    # Verifier ran after Solve hit max_solve_turns (total requests: 1 Intake + 17 Solve + 1 WrapUp + 1 Verifier = 20)
+    assert len(seen_reqs) == 20
+
+  asyncio.run(_test_turn_cap())
+
+  # 4. Cumulative input-token watchdog: soft [HARD WRAP-UP] & hard cap handoff to Verifier!
+  async def _test_token_watchdog() -> None:
+    cfg_tok = HarnessConfig.from_env({
+        "MODEL_NAME": "claude-opus-5-5",
+        "MODEL_BASE_URL": "http://mock.local/v1",
+        "MODEL_API_KEY": "test-proxy-token",
+        "AEGIS_SOLVE_SOFT_INPUT_TOKENS": "150000",
+        "AEGIS_SOLVE_HARD_INPUT_TOKENS": "300000",
+        "AEGIS_MAX_FIX_ROUNDS": "1",
+        "AEGIS_ENABLE_VERIFIER": "1",
+    })
+    seen_reqs: list[dict[str, Any]] = []
+    call_idx = {"n": 0}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+      body = json.loads(req.content.decode())
+      seen_reqs.append(body)
+      call_idx["n"] += 1
+      n = call_idx["n"]
+      if n == 1:
+        delta, finish, ptok = {"content": "Plan: deliver /app/out.txt"}, "stop", 50_000
+      elif n in (2, 3):
+        # Turn 1 brings cumulative input tokens to 180k (>= 150k soft cap -> [HARD WRAP-UP] on turn 2!)
+        # Turn 2 brings cumulative input tokens to 330k (>= 300k hard cap -> clean wrap-up + Verifier handoff!)
+        delta = {
+            "tool_calls": [{
+                "index": 0,
+                "id": f"tok_{n}",
+                "type": "function",
+                "function": {
+                    "name": "write_file",
+                    "arguments": json.dumps({"path": "/app/out.txt", "content": f"t{n}"}),
+                },
+            }]
+        }
+        finish, ptok = "tool_calls", 150_000
+      elif n == 4:
+        assert body.get("tool_choice") == "none"
+        delta, finish, ptok = {"content": "Wrapped up on token watchdog."}, "stop", 5_000
+      else:
+        delta, finish, ptok = {"content": "PASS"}, "stop", 5_000
+      sse = (
+          f"data: {json.dumps({'choices': [{'delta': delta, 'finish_reason': finish}], 'usage': {'prompt_tokens': ptok, 'completion_tokens': 20}})}\n\n"
+          "data: [DONE]\n\n"
+      )
+      return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse.encode())
+
+    sess = FakeSession(
+        instruction="Design cooling plant and deliver /app/out.txt " + ("spec " * 40),
+        time_left_sec=3600.0,
+    )
+    llm = LLMClient(cfg_tok, transport=httpx.MockTransport(handler))
+    orch = AegisOrchestrator(sess, cfg_tok, llm=llm)
+    final = await orch.run()
+    await llm.aclose()
+
+    assert "Wrapped up on token watchdog" in final
+    assert llm.total_prompt_tokens >= 300_000
+    assert "[HARD WRAP-UP" in json.dumps(seen_reqs[2]["messages"])
+    # 1 Intake + 2 Solve + 1 Hard-Cap WrapUp + 1 Verifier = 5 requests
+    assert len(seen_reqs) == 5
+
+  asyncio.run(_test_token_watchdog())
+
+
 def test_cancel_emits_done_within_10s_and_inflight_semaphore() -> None:
   """Verifies WebSocket `cancel` emits `done` promptly and Session caps 8 in-flight."""
 

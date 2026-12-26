@@ -866,6 +866,11 @@ class LLMClient:
   async def aclose(self) -> None:
     await self._http.aclose()
 
+  @property
+  def total_prompt_tokens(self) -> int:
+    """Cumulative input/prompt tokens consumed across all calls."""
+    return self.telemetry.total.input_tokens
+
   def endpoint_url_and_headers(self) -> tuple[str, dict[str, str]]:
     """Returns `(url, headers)` for the configured API style."""
     if self.api_style == "anthropic":
