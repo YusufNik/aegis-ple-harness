@@ -411,6 +411,7 @@ class HarnessConfig:
   max_fix_rounds: int = 1
   max_solve_turns: int = 160
   max_fix_turns: int = 40
+  max_register_fix_turns: int = 12
   solve_soft_input_tokens: int = 20_000_000
   solve_hard_input_tokens: int = 28_000_000
   solve_soft_cost_usd: float = 20.0
@@ -493,6 +494,9 @@ class HarnessConfig:
         max_fix_rounds=max(0, get_int("AEGIS_MAX_FIX_ROUNDS", 1)),
         max_solve_turns=max(10, get_int("AEGIS_MAX_SOLVE_TURNS", 160)),
         max_fix_turns=max(5, get_int("AEGIS_MAX_FIX_TURNS", 40)),
+        max_register_fix_turns=max(
+            3, get_int("AEGIS_MAX_REGISTER_FIX_TURNS", 12)
+        ),
         solve_soft_input_tokens=max(
             100_000, get_int("AEGIS_SOLVE_SOFT_INPUT_TOKENS", 20_000_000)
         ),
@@ -514,6 +518,7 @@ _PHASE_PREFERENCES: dict[str, tuple[str, ...]] = {
     "intake": ("medium", "low", "high"),
     "solve": ("high", "medium", "xhigh", "max"),
     "verify": ("xhigh", "max", "high", "medium"),
+    "verdict": ("high", "medium", "xhigh", "max"),
     "summarize": ("low", "medium", "minimal", "high"),
 }
 

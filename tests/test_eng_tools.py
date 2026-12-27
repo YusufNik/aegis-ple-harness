@@ -2265,3 +2265,257 @@ def test_v3_tool_worker_cwd_isolation_from_stale_aegis_package(
         assert asyncio.run(run_in_worker("math:sqrt", 81.0, timeout_sec=20.0)) == pytest.approx(9.0)
     finally:
         shutdown_tool_worker()
+
+
+# ---------------------------------------------------------------------------
+# 13. AEGIS-PLE v3.1 (#304): clause / table / IFC-Pset / schedule-level register coverage
+# ---------------------------------------------------------------------------
+
+
+def _build_clause_workspace(workdir: Path) -> None:
+    """Synthetic governing documents carrying numeric requirements in clauses, tables, Psets, schedules."""
+    (workdir / "project/criteria").mkdir(parents=True)
+    (workdir / "project/vendor").mkdir(parents=True)
+    (workdir / "project/cost").mkdir(parents=True)
+    (workdir / "project/model").mkdir(parents=True)
+
+    pdf = pymupdf.open()
+    pg = pdf.new_page(width=612, height=792)
+    lines = [
+        "6 SEISMIC DESIGN",
+        "6.1 Anchorage",
+        "Wall anchorage force shall be Fp = 0.4 SDS ka Ie Wp with ka = 1.2.",
+        "6.2 Deflection",
+        "Maximum diaphragm deflection shall not exceed 0.75 in.",
+        "Table 4 Deck capacity: Sn = 1,240 plf",
+    ]
+    for i, ln in enumerate(lines):
+        pg.insert_text((72, 80 + 28 * i), ln, fontsize=10)
+    pdf.save(str(workdir / "project/criteria/SDC-9_Design_Criteria.pdf"))
+    pdf.close()
+
+    d = docx.Document()
+    d.add_heading("5 Design Values", level=1)
+    d.add_paragraph("Resistance factor φ = 0.75 shall be used for tie-down anchors.")
+    t = d.add_table(rows=2, cols=2)
+    t.cell(0, 0).text = "Item"
+    t.cell(0, 1).text = "Unit cost"
+    t.cell(1, 0).text = "Chord steel"
+    t.cell(1, 1).text = "$2.85/lb"
+    d.save(str(workdir / "project/vendor/CAT-77_Connector_Catalogue.docx"))
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Budget"
+    ws.append(["Item", "Amount"])
+    ws.append(["Capital cap (not to exceed)", 395000])
+    ws.append(["Contingency", "10%"])
+    wb.save(str(workdir / "project/cost/COST-12_Cost_Plan.xlsx"))
+
+    m = ifcopenshell.api.run("project.create_file", version="IFC4")
+    proj = ifcopenshell.api.run("root.create_entity", m, ifc_class="IfcProject", name="P")
+    ifcopenshell.api.run("unit.assign_unit", m, length={"is_metric": True, "raw": "MILLIMETERS"})
+    st = ifcopenshell.api.run("root.create_entity", m, ifc_class="IfcBuildingStorey", name="L1")
+    ifcopenshell.api.run("aggregate.assign_object", m, relating_object=proj, products=[st])
+    for i in range(5):
+        w = ifcopenshell.api.run("root.create_entity", m, ifc_class="IfcWall", name=f"PANEL-{i}")
+        ifcopenshell.api.run("spatial.assign_container", m, relating_structure=st, products=[w])
+        p1 = ifcopenshell.api.run("pset.add_pset", m, product=w, name="Pset_PrecastPanel")
+        ifcopenshell.api.run("pset.edit_pset", m, pset=p1, properties={"ParapetTopElevation": 10972.8})
+        p2 = ifcopenshell.api.run("pset.add_pset", m, product=w, name="Pset_WallCommon")
+        ifcopenshell.api.run("pset.edit_pset", m, pset=p2, properties={"Width": 2400.0 + 300.0 * i})
+    m.write(str(workdir / "project/model/MODEL-1_Federated.ifc"))
+
+
+_CLAUSE_REGISTER_CSV = (
+    "document,clause,value\n"
+    "SDC-9 Design Criteria,§6.2,Maximum diaphragm deflection 0.75 in\n"
+    "SDC-9 Design Criteria,Table 9,Deck Sn = 1240 plf\n"
+    "SDC-9 Design Criteria,§6.2,Max drift ratio 0.025\n"
+    "CAT-77 Connector Catalogue,§5,Chord steel unit cost $2.85/lb\n"
+)
+
+
+def _assert_clause_findings(res: dict[str, Any]) -> None:
+    cc = res["clause_coverage"]
+    assert cc is not None and cc["scanned_documents"] == 4
+    advisory = cc["advisory_uncited_candidates"]
+    ifc_psets = cc["uncovered_ifc_psets"]
+    assert len(advisory) <= 15
+    assert all(c["kind"] != "ifc_pset" for c in advisory)
+    flat = [(c["source"], " ".join(c["values"]), c["kind"]) for c in advisory]
+
+    def _has(src_part: str, val: str) -> bool:
+        return any(src_part in s and val in v for s, v, _ in flat)
+
+    # Missing requirements inside an already-cited document (clause-level, not document-level!)
+    assert _has("SDC-9", "1.2")  # ka = 1.2 in 6.1
+    assert _has("CAT-77", "0.75")  # resistance factor phi = 0.75 (doc cited for unit cost only)
+    # Schedule governing value in advisory list + IFC property-set in dedicated uncovered_ifc_psets
+    assert _has("COST-12", "395000")
+    assert cc["uncovered_ifc_pset_count"] >= 1
+    assert any("MODEL-1" in c["source"] and "10972.8" in " ".join(c["values"]) for c in ifc_psets)
+    # Per-element Pset attribute (5 distinct widths) is NOT a governing single value
+    assert not any("Width" in c["snippet"] for c in ifc_psets + advisory)
+    # Covered values never reported
+    assert not _has("SDC-9", "1240")
+    assert not _has("CAT-77", "2.85")
+    assert not any(s.endswith("SDC-9_Design_Criteria.pdf") and v.startswith("0.75") for s, v, _ in flat)
+    # Citation verification
+    sev = {(m["cited_clause"], m["severity"]) for m in cc["citation_mismatches"]}
+    assert ("Table 9", "section_not_found") in sev
+    assert ("§6.2", "value_unverified") in sev
+    assert cc["high_precision_mismatch_count"] >= 1
+    assert cc["elapsed_s"] < 10.0
+    assert res["status"] == "warn"
+    assert any("IFC Pset_*" in i for i in res["issues"])
+    assert any("high-precision citation mismatch" in i for i in res["issues"])
+
+
+def test_v31_clause_level_register_coverage_local_mode(tmp_path: Path) -> None:
+    from aegis.tools.register_audit import audit_constraint_register_local
+
+    workdir = tmp_path / "task"
+    _build_clause_workspace(workdir)
+    reg = tmp_path / "constraint_register.csv"
+    reg.write_text(_CLAUSE_REGISTER_CSV, encoding="utf-8")
+    res = audit_constraint_register_local(str(reg), str(workdir), max_rows=50)
+    _assert_clause_findings(res)
+
+    # clause_scan=False keeps the v3.0 document-level behaviour
+    res_doc = audit_constraint_register_local(str(reg), str(workdir), max_rows=50, clause_scan=False)
+    assert res_doc["clause_coverage"] is None
+
+    # Completing all governing docs + IFC Psets + valid citations yields status=="pass" even when
+    # non-blocking prose advisory_uncited_candidates (e.g. COST-12 Contingency 10%) remain!
+    reg_clean = tmp_path / "constraint_register_clean.csv"
+    reg_clean.write_text(
+        "document,clause,value\n"
+        "SDC-9 Design Criteria,§6.2,Maximum diaphragm deflection 0.75 in\n"
+        "SDC-9 Design Criteria,Table 4,Deck Sn = 1240 plf\n"
+        "SDC-9 Design Criteria,§6.1,Wall anchorage ka = 1.2\n"
+        "CAT-77 Connector Catalogue,§5,Chord steel unit cost $2.85/lb\n"
+        "CAT-77 Connector Catalogue,§5,Tie-down resistance factor phi = 0.75\n"
+        "COST-12 Cost Plan,Budget,Capital cap 395000 USD\n"
+        "MODEL-1 Federated model,Pset_PrecastPanel,Parapet top elevation 10972.8 mm\n",
+        encoding="utf-8",
+    )
+    res_clean = audit_constraint_register_local(str(reg_clean), str(workdir), max_rows=50)
+    cc_clean = res_clean["clause_coverage"]
+    assert res_clean["status"] == "pass", res_clean["issues"]
+    assert cc_clean["uncovered_ifc_pset_count"] == 0
+    assert cc_clean["high_precision_mismatch_count"] == 0
+    assert len(cc_clean["advisory_uncited_candidates"]) >= 1  # Contingency 10% is advisory only
+    vals = " ".join(" ".join(c["values"]) for c in cc_clean["advisory_uncited_candidates"])
+    for v in ("1.2", "395000", "10972.8"):
+        assert v not in vals
+
+
+def test_v31_clause_level_register_coverage_via_tool_handler(env: Any) -> None:
+    """End-to-end over the WS mock: docs are fetched from the 'task container' into serve scratch."""
+    session, ctx, workdir, scratch = env
+    _build_clause_workspace(workdir)
+    (workdir / "output").mkdir()
+    (workdir / "output/constraint_register.csv").write_text(_CLAUSE_REGISTER_CSV, encoding="utf-8")
+    res = asyncio.run(
+        execute_tool("audit_constraint_register", {"path": "output/constraint_register.csv"}, ctx)
+    )
+    assert not res.is_error, res.text[:500]
+    data = json.loads(res.text)
+    _assert_clause_findings(data)
+    assert res.metadata["uncovered_ifc_psets"] >= 1
+    assert res.metadata["advisory_uncited_candidates"] >= 3
+    assert list(scratch.iterdir()) in ([], [scratch / ws_mod.FILE_CACHE_DIRNAME])
+    ws_mod.clear_file_cache(ctx.scratch_dir)
+
+
+def test_v31_numeric_extraction_ignores_identifiers() -> None:
+    from aegis.tools._clause_scan import extract_numbers
+
+    vals = [v for v, _ in extract_numbers("Per §6.2.3 and Table 4-1 of EOR-DC-RD-01 Rev 2 (2026-07-14), pf = 43.66 psf")]
+    assert vals == [43.66]
+    money = extract_numbers("Capital cap $395k; chord steel $2.85/lb")
+    assert (395000.0, "$") in money and any(abs(v - 2.85) < 1e-9 for v, _ in money)
+    assert extract_numbers("Provide 2 anchors per panel in 2026") == []
+    assert [v for v, _ in extract_numbers("phi = 0.75; R = 3")] == [0.75, 3.0]
+
+
+def test_v31_value_cited_to_other_document_is_a_citation_mismatch(tmp_path: Path) -> None:
+    """A governing value carried only by rows citing a document that lacks it is not silently 'covered'."""
+    from aegis.tools.register_audit import audit_constraint_register_local
+
+    workdir = tmp_path / "task"
+    _build_clause_workspace(workdir)
+    reg = tmp_path / "constraint_register.csv"
+    # 395000 lives in COST-12 (schedule), 10972.8 in MODEL-1 (Pset) -- both attributed to SDC-9 here.
+    reg.write_text(
+        _CLAUSE_REGISTER_CSV
+        + "SDC-9 Design Criteria,§6.1,Capital cap 395000 USD\n"
+        + "SDC-9 Design Criteria,§6.1,Parapet top elevation 10972.8 mm\n",
+        encoding="utf-8",
+    )
+    res = audit_constraint_register_local(str(reg), str(workdir), max_rows=50)
+    cc = res["clause_coverage"]
+    other = [m for m in cc["citation_mismatches"] if m["severity"] == "value_cited_to_other_doc"]
+    assert cc["citation_value_other_doc_count"] == len(other) >= 1
+    assert any(
+        m["value"] == "395000" and "COST-12" in m["source_document"] and m["cited_clause"] == "§6.1"
+        for m in other
+    )
+    assert all("SDC-9" in m["cited_source"] for m in other)
+    assert res["status"] in ("warn", "fail")
+
+    # Correct attribution clears the finding.
+    reg_ok = tmp_path / "constraint_register_ok.csv"
+    reg_ok.write_text(
+        _CLAUSE_REGISTER_CSV
+        + "COST-12 Cost Plan,Budget,Capital cap 395000 USD\n"
+        + "MODEL-1 Federated model,Pset_PrecastPanel,Parapet top elevation 10972.8 mm\n",
+        encoding="utf-8",
+    )
+    cc_ok = audit_constraint_register_local(str(reg_ok), str(workdir), max_rows=50)["clause_coverage"]
+    assert cc_ok["citation_value_other_doc_count"] == 0
+
+
+def test_v31_secondary_cross_ref_and_json_metadata_skip(tmp_path: Path) -> None:
+    """Row citing DocA while text explicitly references primary workspace DocB triggers secondary_cross_ref; JSON metadata.* skipped."""
+    from aegis.tools.register_audit import audit_constraint_register_local
+
+    workdir = tmp_path / "task"
+    _build_clause_workspace(workdir)
+    (workdir / "project/criteria/HAZ-01_Hazard.json").write_text(
+        json.dumps(
+            {
+                "response": {
+                    "data": {"sds": 0.407},
+                    "metadata": {"pgadFloor": 0.53, "pgadPercentileFactor": 1.0},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    reg = tmp_path / "constraint_register.csv"
+    reg.write_text(
+        "document,clause,value,notes\n"
+        "SDC-9 Design Criteria,§6.2,Maximum diaphragm deflection 0.75 in,Primary criteria\n"
+        "SDC-9 Design Criteria,§6.1,Tie-down factor phi = 0.75,Quoted per CAT-77 §5\n"
+        "SDC-9 Design Criteria,§6.1,Wall anchorage ka = 1.2,Supersedes COST-12 draft\n"
+        "CAT-77 Connector Catalogue,§5,Chord steel unit cost $2.85/lb,Vendor rate\n"
+        "COST-12 Cost Plan,Budget,Capital cap 395000 USD,Budget ceiling\n"
+        "MODEL-1 Federated model,Pset_PrecastPanel,Parapet top elevation 10972.8 mm,Model datum\n"
+        "HAZ-01 Hazard,data,SDS = 0.407,Site hazard\n",
+        encoding="utf-8",
+    )
+    res = audit_constraint_register_local(str(reg), str(workdir), max_rows=50)
+    cc = res["clause_coverage"]
+    # JSON metadata.* keys must never appear in advisory_uncited_candidates
+    assert not any("metadata" in c["section"].lower() for c in cc["advisory_uncited_candidates"])
+    # Secondary cross-ref flags row 3 ("per CAT-77 §5" under SDC-9) but NOT row 4 ("Supersedes COST-12")
+    xrefs = [m for m in cc["citation_mismatches"] if m["severity"] == "secondary_cross_ref"]
+    assert cc["citation_secondary_cross_ref_count"] == 1
+    assert len(xrefs) == 1
+    assert xrefs[0]["row"] == 3
+    assert "CAT-77" in xrefs[0]["referenced_workspace_doc"]
+    assert "SDC-9" in xrefs[0]["cited_source"]
+    assert res["status"] == "warn"
+    assert any("secondary_cross_ref" in i for i in res["issues"])

@@ -21,6 +21,7 @@ Provides ``audit_constraint_register`` — a 100% generalizable serve-side tool 
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import csv
 import io
@@ -36,6 +37,7 @@ from typing import Any
 
 from aegis.tool_worker import WorkerExecutionError, run_in_worker
 from aegis.tools import ToolContext, ToolResult
+from aegis.tools._clause_scan import SCANNABLE_EXTS, clause_level_audit
 from aegis.tools.office_audit import _detect_packed_multi_limit, _stream_ooxml_workbook_meta
 from aegis.tools.workspace import json_result, staged_task_file
 
@@ -628,8 +630,16 @@ def audit_constraint_register_local(
     max_rows: int | None = None,
     sheet_name: str | None = None,
     scratch_dir: str = "/tmp",
+    doc_files: dict[str, str] | None = None,
+    clause_scan: bool = True,
+    max_uncited: int = 15,
 ) -> dict[str, Any]:
-    """Deterministically audit a constraint register against governing input documents in ``workdir``."""
+    """Deterministically audit a constraint register against governing input documents in ``workdir``.
+
+    Document-level coverage plus clause / table / IFC-Pset / schedule-level requirement
+    coverage and citation verification (``clause_scan=True``). Document text comes from
+    ``doc_files`` (workspace rel_path -> local path) or, in local mode, from ``workdir``.
+    """
     os.makedirs(scratch_dir, exist_ok=True)
     local_file, display_name, should_unlink = _resolve_register_source(register_path, scratch_dir)
     try:
@@ -682,6 +692,7 @@ def audit_constraint_register_local(
     total_prose_only = 0
     total_duplicates = 0
     total_superseded_cites = 0
+    clause_rows: list[dict[str, Any]] = []
 
     # Filter out project-wide prefixes shared by >= 3 active governing documents (e.g., "av cr 2604"
     # shared by 6 distinct project files), while keeping unique codes AND 2-file companion study
@@ -700,8 +711,20 @@ def audit_constraint_register_local(
         val_text = " ".join(vals[i] for i in value_idxs if i < len(vals) and vals[i]).strip()
         full_text = " ".join(v for v in vals if v).strip()
 
+        src_set_idxs = set(source_idxs)
+        non_src_text = " ".join(vals[i] for i in range(len(vals)) if i not in src_set_idxs and vals[i]).strip()
         if not src_text:
             missing_source_rows.append(rnum)
+        clause_rows.append(
+            {
+                "row": rnum,
+                "src": src_text,
+                "clause": cls_text,
+                "value": val_text,
+                "non_src": non_src_text,
+                "full": full_text,
+            }
+        )
 
         norm_src = _norm_text(src_text)
         norm_full = _norm_text(full_text)
@@ -835,13 +858,63 @@ def audit_constraint_register_local(
     if total_duplicates > 0:
         issues.append(f"{total_duplicates} duplicate register row(s) detected.")
 
+    # Clause / table / IFC-Pset / schedule-level coverage + citation verification
+    clause_cov: dict[str, Any] | None = None
+    if clause_scan:
+        files_map: dict[str, str] = dict(doc_files or {})
+        if not files_map and workdir:
+            for d in governing_docs + reference_docs:
+                files_map[d["rel_path"]] = os.path.join(workdir, d["rel_path"])
+        if files_map:
+            clause_cov = clause_level_audit(
+                governing_docs=governing_docs,
+                reference_docs=reference_docs,
+                doc_files=files_map,
+                register_rows=clause_rows,
+                row_matches_doc=_row_matches_doc,
+                norm_text=_norm_text,
+                max_uncited=max_uncited,
+            )
+            if clause_cov["uncovered_ifc_pset_count"]:
+                top_ifc = [
+                    f"{posixpath.basename(c['source'])} {c['section']}: {', '.join(c['values'][:3])}".strip()
+                    for c in clause_cov["uncovered_ifc_psets"][:6]
+                ]
+                issues.append(
+                    f"{clause_cov['uncovered_ifc_pset_count']} high-signal IFC Pset_* dimensional/rating "
+                    f"property value(s) have no register row carrying their value, e.g. {top_ifc}. "
+                    "Verify whether each governs the design and cite the IFC file + Pset_* directly."
+                )
+            if clause_cov["high_precision_mismatch_count"]:
+                issues.append(
+                    f"{clause_cov['high_precision_mismatch_count']} high-precision citation mismatch(es) found "
+                    f"({clause_cov['citation_section_not_found_count']} section/table not found; "
+                    f"{clause_cov['citation_secondary_cross_ref_count']} secondary_cross_ref to another workspace doc; "
+                    f"{clause_cov['citation_value_other_doc_count']} governing value(s) attributed to a different doc) "
+                    "— verify primary source attribution and citations."
+                )
+
     high_priority_uncovered = [u for u in uncovered_gov if u["priority"] <= 2]
+    clause_gap = bool(
+        clause_cov
+        and (
+            clause_cov.get("uncovered_ifc_pset_count", 0) > 0
+            or clause_cov.get("high_precision_mismatch_count", 0) > 0
+        )
+    )
     status = (
         "fail"
         if (data_row_count == 0 or exceeds_max_rows or total_superseded_cites > 0)
         else (
             "warn"
-            if (high_priority_uncovered or total_packed > 0 or total_prose_only > 0 or missing_source_rows or total_duplicates > 0)
+            if (
+                high_priority_uncovered
+                or total_packed > 0
+                or total_prose_only > 0
+                or missing_source_rows
+                or total_duplicates > 0
+                or clause_gap
+            )
             else "pass"
         )
     )
@@ -886,6 +959,7 @@ def audit_constraint_register_local(
             "superseded_citation_count": total_superseded_cites,
             "superseded_citations": superseded_citations,
         },
+        "clause_coverage": clause_cov,
     }
 
 
@@ -896,9 +970,12 @@ TOOL_SCHEMA: dict[str, Any] = {
         "description": (
             "Deterministically audit an engineering constraint/requirement/compliance register "
             "(.xlsx, .csv, or inside a submission .zip) against all non-superseded governing "
-            "input documents in workdir: reports uncovered governing documents with 0 cited rows, "
-            "accidental citations of superseded/cancelled documents, max_rows cap compliance, "
-            "packed multi-limit rows, prose-only rows lacking numeric/code values, and duplicates."
+            "input documents in workdir: document-level coverage, high-precision IFC Pset_* "
+            "dimensional/rating coverage (uncovered_ifc_psets), citation verification "
+            "(citation_mismatches: section_not_found, secondary_cross_ref to another workspace doc, "
+            "value_cited_to_other_doc, value_unverified), selective advisory_uncited_candidates "
+            "checklist (non-blocking), superseded/cancelled citations, max_rows cap, packed "
+            "multi-limit rows, prose-only rows, and duplicates."
         ),
         "parameters": {
             "type": "object",
@@ -915,6 +992,16 @@ TOOL_SCHEMA: dict[str, Any] = {
                     "type": "string",
                     "description": "Optional explicit worksheet name for .xlsx registers.",
                 },
+                "clause_scan": {
+                    "type": "boolean",
+                    "description": "Run clause/table/IFC-Pset/schedule-level coverage + citation checks (default true).",
+                    "default": True,
+                },
+                "max_uncited": {
+                    "type": "integer",
+                    "description": "Max advisory_uncited_candidates returned, highest signal first (default 15).",
+                    "default": 15,
+                },
             },
             "required": ["path"],
         },
@@ -922,18 +1009,27 @@ TOOL_SCHEMA: dict[str, Any] = {
 }
 
 
-async def _list_task_container_files(ctx: ToolContext) -> list[str]:
-    """Fetch relative workspace file paths from the task container over WebSocket.
+_MAX_DOC_FETCH_BYTES = 40 * 1024 * 1024
+_MAX_GOV_FETCH_TOTAL = 150 * 1024 * 1024
+_MAX_REF_FETCH_TOTAL = 60 * 1024 * 1024
+_MAX_FETCH_COUNT = 90
+
+
+async def _list_task_container_files(ctx: ToolContext) -> list[tuple[str, int]]:
+    """Fetch ``(relative path, size)`` for workspace files from the task container over WebSocket.
 
     In AEGIS-PLE's two-container architecture, ``ctx.workdir`` lives inside the task
     container (not the serve container), so we list filenames via ``ctx.session.exec``
-    without transferring input file bytes!
+    without transferring input file bytes. Size is ``-1`` when ``find -printf`` is unavailable.
     """
+    prune = (
+        r"\( -name .git -o -name __pycache__ -o -name node_modules -o -name .venv -o -name output "
+        r"-o -name deliverables \) -prune"
+    )
     cmd = (
         f"cd {shlex.quote(ctx.workdir)} && "
-        "find . -maxdepth 6 "
-        r"\( -name .git -o -name __pycache__ -o -name node_modules -o -name .venv -o -name output -o -name deliverables \) -prune "
-        "-o -type f -print 2>/dev/null | sed 's|^\\./||' | LC_ALL=C sort"
+        f"(find . -maxdepth 6 {prune} -o -type f -printf '%s\\t%P\\n' 2>/dev/null "
+        f"|| find . -maxdepth 6 {prune} -o -type f -print 2>/dev/null | sed 's|^\\./||') | LC_ALL=C sort -k2"
     )
     time_left = ctx.session.time_left() if hasattr(ctx.session, "time_left") else None
     timeout_sec = 20 if time_left is None else min(20, max(5, int(time_left)))
@@ -942,7 +1038,41 @@ async def _list_task_container_files(ctx: ToolContext) -> list[str]:
         stdout = str(res.get("output") or res.get("stdout") or "")
     else:
         stdout = str(getattr(res, "output", None) or getattr(res, "stdout", "") or "")
-    return [line.strip() for line in stdout.splitlines() if line.strip()]
+    out: list[tuple[str, int]] = []
+    for line in stdout.splitlines():
+        line = line.rstrip("\n")
+        if not line.strip():
+            continue
+        if "\t" in line:
+            size_s, rel = line.split("\t", 1)
+            try:
+                out.append((rel.strip(), int(size_s)))
+                continue
+            except ValueError:
+                pass
+        out.append((line.strip(), -1))
+    return out
+
+
+def _select_docs_to_fetch(files: list[tuple[str, int]]) -> list[str]:
+    """Governing docs first (candidate extraction), then reference docs (citation checks), bounded."""
+    sizes = dict(files)
+    buckets = _classify_workspace_paths([p for p, _ in files])
+    chosen: list[str] = []
+    for bucket, cap in ((buckets["governing"], _MAX_GOV_FETCH_TOTAL), (buckets["reference"], _MAX_REF_FETCH_TOTAL)):
+        total = 0
+        for d in bucket:
+            rel = d["rel_path"]
+            if d["ext"] not in SCANNABLE_EXTS:
+                continue
+            sz = sizes.get(rel, -1)
+            if sz > _MAX_DOC_FETCH_BYTES or (sz > 0 and total + sz > cap):
+                continue
+            total += max(sz, 0)
+            chosen.append(rel)
+            if len(chosen) >= _MAX_FETCH_COUNT:
+                return chosen
+    return chosen
 
 
 async def handle_audit_constraint_register(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
@@ -952,12 +1082,32 @@ async def handle_audit_constraint_register(args: dict[str, Any], ctx: ToolContex
         return ToolResult(text="error: 'path' must be a non-empty string", is_error=True)
     max_rows = int(args["max_rows"]) if args.get("max_rows") is not None else None
     sheet_name = str(args["sheet_name"]) if args.get("sheet_name") else None
+    clause_scan = args.get("clause_scan", True)
+    if not isinstance(clause_scan, bool):
+        return ToolResult(text="error: 'clause_scan' must be a boolean (true/false)", is_error=True)
+    max_uncited = max(5, min(60, int(args.get("max_uncited", 15))))
 
-    workspace_files = await _list_task_container_files(ctx)
-    async with staged_task_file(ctx, path) as (local_path, resolved, _):
+    listed = await _list_task_container_files(ctx)
+    workspace_files = [p for p, _ in listed]
+    async with contextlib.AsyncExitStack() as stack:
+        local_path, resolved, _ = await stack.enter_async_context(staged_task_file(ctx, path))
         excl_rel: str | None = None
         if ctx.workdir and resolved.startswith(posixpath.normpath(ctx.workdir).rstrip("/") + "/"):
             excl_rel = posixpath.relpath(resolved, posixpath.normpath(ctx.workdir))
+        doc_files: dict[str, str] = {}
+        if clause_scan:
+            for rel in _select_docs_to_fetch(listed):
+                if rel == excl_rel:
+                    continue
+                try:
+                    lp, _, _ = await stack.enter_async_context(
+                        staged_task_file(ctx, posixpath.join(ctx.workdir, rel), suffix=posixpath.splitext(rel)[1])
+                    )
+                    doc_files[rel] = lp
+                except Exception as exc:
+                    if type(exc).__name__ == "Cancelled" or isinstance(exc, asyncio.CancelledError):
+                        raise
+                    continue
         try:
             payload = await run_in_worker(
                 "aegis.tools.register_audit:audit_constraint_register_local",
@@ -968,6 +1118,9 @@ async def handle_audit_constraint_register(args: dict[str, Any], ctx: ToolContex
                 max_rows=max_rows,
                 sheet_name=sheet_name,
                 scratch_dir=ctx.scratch_dir,
+                doc_files=doc_files,
+                clause_scan=clause_scan,
+                max_uncited=max_uncited,
                 timeout_sec=60.0,
             )
         except WorkerExecutionError as exc:
@@ -977,12 +1130,17 @@ async def handle_audit_constraint_register(args: dict[str, Any], ctx: ToolContex
                 metadata={"path": resolved, "incomplete": True, "kind": exc.kind},
             )
     payload["register"] = resolved
+    cc = payload.get("clause_coverage") or {}
     return json_result(
         payload,
         metadata={
             "path": resolved,
             "status": payload["status"],
             "uncovered_governing_docs": len(payload["document_coverage"]["uncovered_governing_docs"]),
+            "uncovered_ifc_psets": cc.get("uncovered_ifc_pset_count", 0),
+            "advisory_uncited_candidates": len(cc.get("advisory_uncited_candidates") or ()),
+            "citation_mismatches": cc.get("citation_mismatch_count", 0),
+            "secondary_cross_refs": cc.get("citation_secondary_cross_ref_count", 0),
         },
     )
 

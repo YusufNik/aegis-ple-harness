@@ -2970,3 +2970,290 @@ def test_v30_six_hour_verifier_trivial_guard_verdict_parser_and_closure_loop() -
     assert any("ROLLBACK triggered" in lg for lg in sess_rb.logs)
 
   asyncio.run(_run())
+
+
+# ---------------------------------------------------------------------------
+# AEGIS-PLE v3.1 regression tests (Batch A1 forensics, board #302 / #304)
+# ---------------------------------------------------------------------------
+
+V31_MEP_PASS = (
+    "PASS\n\n"
+    "### Independent Peer-Review Verification Summary (`hall_seed000_d000`)\n\n"
+    "All `[CRITICAL G-GATE]` checks were independently verified against "
+    "`output/solution.py`, `output/model.ifc`, `output/reconciliation.json`, and all "
+    "seven input PNG drawing sheets (`A-101`, `A-301`, `A-601`, `A-602`, `E-101`, "
+    "`F-101`, `M-101`):\n\n"
+    "- **Schema & Modelling Contract (G0)**: **PASS** \u2014 `audit_ifc` reports 0 EXPRESS schema errors.\n"
+    "- **Clash (G3)**: **PASS** \u2014 0 hard clashes; zero defects found.\n"
+)
+V31_SEISMIC_PASS = (
+    "PASS\n\n"
+    "Independent adversarial peer review of `/filesystem/pkg/output/submission.zip` "
+    "confirmed all `[CRITICAL G-GATE]` structural, protocol, geometric, cost, and "
+    "constraint-register requirements:\n\n"
+    "1. **Deterministic Deliverable & Schema Audits**:\n"
+    "   - `audit_zip`: PASS \u2014 5/5 required root files (`design_record.json`, `diaphragm_plan.dxf`).\n"
+    "   - `audit_xlsx`: PASS \u2014 no formula errors.\n"
+)
+V31_ROOF_FAIL = (
+    "The submission passes archive integrity, schema, DXF layer/entity reconciliation, "
+    "BOM arithmetic, and all structural hard gates under the baseline FE model, **but "
+    "FAILS peer review due to `[CRITICAL G-GATE]` wrong-clause citations and missing "
+    "verbatim constants in `constraint_register.xlsx`**:\n\n"
+    "1. **[CRITICAL G-GATE]** Register row CRIT-12 cites EOR-DC-RD-01 \u00a75.1 instead of \u00a76.2.\n"
+    "2. **[CRITICAL G-GATE]** Missing verbatim constant row for GCp = -3.2 in the register.\n"
+)
+V31_COOLING_FAIL = (
+    "The peer-review audit of `/filesystem/pkg/output/submission.zip` identified genuine "
+    "**`[CRITICAL G-GATE]`** defects in `flush_plan.csv`, `constraint_register.csv`, and "
+    "cross-file reconciliation that must be corrected before final sign-off."
+)
+
+
+def _v31_last_user_text(msgs: list[dict[str, Any]]) -> str:
+  for m in reversed(msgs):
+    if m.get("role") == "user":
+      c = m.get("content")
+      return c if isinstance(c, str) else json.dumps(c)
+  return ""
+
+
+def test_v31_markdown_safe_verdict_parser_and_scope_classifier() -> None:
+  from aegis.orchestrator import _classify_fix_scope, _has_explicit_verdict
+
+  # 1. Exact Batch A1 false-fail strings (mep-routing & seismic) now PASS.
+  assert _is_pass_verdict(V31_MEP_PASS) is True
+  assert _is_pass_verdict(V31_SEISMIC_PASS) is True
+  assert _is_pass_verdict(
+      "PASS\n\nAll `[CRITICAL G-GATE]` checks were independently verified."
+  ) is True
+  assert _is_pass_verdict("**VERDICT:** PASS\n**SCOPE:** NONE\n**DEFECTS:**\n- none") is True
+  assert _is_pass_verdict("### Verdict: PASS\nSCOPE: NONE\nDEFECTS: none") is True
+  assert _is_pass_verdict("PASS", hit_deadline=True) is True
+
+  # 2. Real FAIL strings still fail (no false pass).
+  assert _is_pass_verdict(V31_ROOF_FAIL) is False
+  assert _is_pass_verdict(V31_COOLING_FAIL) is False
+  assert _is_pass_verdict("VERDICT: FAIL\nSCOPE: FULL\nDEFECTS:\n- [CRITICAL G-GATE] x") is False
+  assert _is_pass_verdict("PASS\nVERDICT: FAIL\nSCOPE: FULL") is False
+  assert _is_pass_verdict(
+      "PASS\n\n### Defects\n- **[CRITICAL G-GATE]** water use 12,609 kgal > 12,600 kgal cap"
+  ) is False
+  assert _is_pass_verdict("PASS\n- **Clash (G3)**: **FAIL** \u2014 2 hard clashes") is False
+  assert _is_pass_verdict("FAIL\n- register incomplete") is False
+  assert _is_pass_verdict("Looks fine overall.") is False
+
+  # 3. Explicit-verdict detection (drives the forced wrap-up)
+  assert _has_explicit_verdict(V31_MEP_PASS) is True
+  assert _has_explicit_verdict("**VERDICT: FAIL**\nSCOPE: FULL") is True
+  assert _has_explicit_verdict(
+      "The engineering analysis, independent solver verification and all gates were reviewed"
+  ) is False
+  assert _has_explicit_verdict("") is False
+
+  # 4. Scope classifier: explicit SCOPE, safety override, and fallback.
+  reg_only = (
+      "VERDICT: FAIL\nSCOPE: REGISTER_ONLY\nDEFECTS:\n"
+      "- [CRITICAL G-GATE] constraint_register.xlsx is missing atomic rows for SDC-02 \u00a76"
+      " (Fp = 0.4\u00b7S_DS\u00b7ka\u00b7Ie\u00b7Wp) and the PROC-114 capital cap.\n"
+      "- [CRITICAL G-GATE] Row CRIT-07 cites the wrong clause (\u00a75.2 instead of \u00a76.2.3).\n"
+  )
+  assert _classify_fix_scope(reg_only) == "register_only"
+  assert _classify_fix_scope("**SCOPE:** `REGISTER_ONLY`\n- register row R17 missing") == "register_only"
+  # Declared REGISTER_ONLY but a hard-cap exceedance -> safety override to FULL
+  assert _classify_fix_scope(
+      "VERDICT: FAIL\nSCOPE: REGISTER_ONLY\nDEFECTS:\n"
+      "- [CRITICAL G-GATE] ANNEX water use 12,609 kgal exceeds the 12,600 kgal hard allocation cap.\n"
+  ) == "full"
+  assert _classify_fix_scope("VERDICT: FAIL\nSCOPE: FULL\n- register row missing") == "full"
+  # Fallback without SCOPE line: register/citation-only defects -> register_only
+  assert _classify_fix_scope(V31_ROOF_FAIL) == "register_only"
+  # Fallback: any design/geometry defect -> full
+  assert _classify_fix_scope(
+      "1. [CRITICAL G-GATE] Duct CT-1 clashes with column C3 (12 mm penetration).\n"
+      "2. [CRITICAL G-GATE] Register row R4 cites the wrong clause.\n"
+  ) == "full"
+  # No identifiable defect lines -> conservative full
+  assert _classify_fix_scope("Some unstructured prose without bullets.") == "full"
+
+
+def test_v31_prompts_config_hard_caps_bands_and_register_scope() -> None:
+  from aegis.orchestrator import FORCED_VERDICT_PROMPT, REGISTER_FIX_PROMPT
+
+  for token in ("VERDICT: PASS | FAIL", "SCOPE: NONE | REGISTER_ONLY | FULL", "DEFECTS:"):
+    assert token in VERIFIER_SYSTEM_PROMPT
+    assert token in FORCED_VERDICT_PROMPT
+  assert "NEVER reject or trigger a fix round solely for cosmetic" in VERIFIER_SYSTEM_PROMPT
+  # Hard caps, single-band rule & transcription integrity in Solve + Verifier
+  assert "99.5%" in WORKER_SYSTEM_PROMPT and "0.01%" in WORKER_SYSTEM_PROMPT
+  assert "ONE governing allowed band" in WORKER_SYSTEM_PROMPT
+  assert "transcribed metadata" in WORKER_SYSTEM_PROMPT
+  assert "Hard-Cap Check" in VERIFIER_SYSTEM_PROMPT and "0.5%" in VERIFIER_SYSTEM_PROMPT
+  assert "Single-Band Rule" in VERIFIER_SYSTEM_PROMPT
+  assert "Transcription Integrity" in VERIFIER_SYSTEM_PROMPT
+  for prompt in (WORKER_SYSTEM_PROMPT, VERIFIER_SYSTEM_PROMPT, REGISTER_FIX_PROMPT):
+    for key in (
+        "uncovered_docs",
+        "citation_mismatches",
+        "secondary_cross_ref",
+        "uncovered_ifc_psets",
+        "advisory_uncited_candidates",
+        "selective checklist",
+        "primary governing workspace document",
+    ):
+      assert key in prompt, f"{key!r} missing from prompt"
+    assert "resolve every `uncited_clause_requirements`" not in prompt
+  assert "after ANY fix round" in WORKER_SYSTEM_PROMPT
+  # Tier-1 discrete sizing policy preserved (no over-conservatism regression)
+  assert "DCR <= 1.00" in WORKER_SYSTEM_PROMPT
+  # Register-scoped fix prompt directives
+  reg = REGISTER_FIX_PROMPT.format(round_idx=1, verdict="- register row R17 missing", max_turns=12)
+  assert "Do NOT re-run design optimization" in reg
+  assert "audit_constraint_register" in reg and "audit_tables_reconcile" in reg
+  assert "at most 12 tool turns" in reg
+
+  cfg_def = HarnessConfig.from_env({"MODEL_NAME": "gemini-4-neon"})
+  assert cfg_def.max_register_fix_turns == 12
+  cfg_env = HarnessConfig.from_env({"MODEL_NAME": "gemini-4-neon", "AEGIS_MAX_REGISTER_FIX_TURNS": "7"})
+  assert cfg_env.max_register_fix_turns == 7
+  from aegis.config import select_effort as _sel
+
+  assert _sel(cfg_def.spec, "verdict", cfg_def) == "high"
+
+
+def _v31_make_llm(cfg: HarnessConfig, calls: list[dict[str, Any]], *, verify_mode: str, forced_text: str = "") -> Any:
+  class _V31LLM:
+    api_style = "openai"
+    context_window = 1_048_576
+    output_ceiling = 65_536
+    max_output = 65_536
+    last_prompt_tokens = 0
+
+    def __init__(self) -> None:
+      self.telemetry = TokenTelemetry(cfg.spec)
+      self.solve_turn = 0
+
+    async def complete(self, **kw: Any) -> Reply:
+      phase = str(kw.get("phase"))
+      calls.append({
+          "phase": phase,
+          "effort": kw.get("effort"),
+          "tool_choice": kw.get("tool_choice"),
+          "last_user": _v31_last_user_text(kw["messages"]),
+      })
+      r = Reply()
+
+      def _tool(name: str = "list_files", args: str = "{}") -> Reply:
+        r.add_call_delta({
+            "index": 0,
+            "id": f"{phase}_{len(calls)}",
+            "function": {"name": name, "arguments": args},
+        })
+        r.finalize_calls(len(calls))
+        r.finish = "tool_calls"
+        return r
+
+      if phase == "intake":
+        r.text, r.finish = "Plan", "stop"
+        return r
+      if phase == "solve":
+        self.solve_turn += 1
+        if self.solve_turn == 1:
+          return _tool(
+              "write_file",
+              json.dumps({"path": "/app/output/constraint_register.csv", "content": "id,clause\nR1,6.2\n"}),
+          )
+        r.text, r.finish = "Solved: /app/output/constraint_register.csv", "stop"
+        return r
+      if phase == "verify-r1":
+        if verify_mode == "cap":
+          return _tool()
+        r.text, r.finish = V31_SEISMIC_PASS, "stop"
+        return r
+      if phase == "verify-r1-wrapup":
+        r.text, r.finish = "", "stop"
+        return r
+      if phase == "verify-r1-verdict":
+        r.text, r.finish = forced_text, "stop"
+        return r
+      if phase.startswith("fix-r1") and not phase.endswith("wrapup"):
+        return _tool()
+      r.text, r.finish = f"Wrapped {phase}", "stop"
+      return r
+
+    async def aclose(self) -> None:
+      pass
+
+  return _V31LLM()
+
+
+def test_v31_forced_verifier_verdict_and_register_scoped_fix_round() -> None:
+  async def _run() -> None:
+    instr = "Design roof deck and write constraint register + submission.zip. " + ("spec " * 120)
+
+    # A. Verifier caps out with an EMPTY wrap-up -> forced structured verdict
+    # (tool-less, high effort) -> REGISTER_ONLY -> bounded register-scoped fix.
+    cfg = HarnessConfig.from_env({"MODEL_NAME": "gemini-4-neon", "MODEL_BASE_URL": "http://mock/v1"})
+    calls: list[dict[str, Any]] = []
+    reg_verdict = (
+        "VERDICT: FAIL\nSCOPE: REGISTER_ONLY\nDEFECTS:\n"
+        "- [CRITICAL G-GATE] constraint_register.csv is missing atomic row for clause \u00a76.2.1 (GCp = -3.2).\n"
+    )
+    sess = FakeSession(instruction=instr, time_left_sec=3600.0)
+    orch = AegisOrchestrator(sess, cfg, llm=_v31_make_llm(cfg, calls, verify_mode="cap", forced_text=reg_verdict))  # type: ignore[arg-type]
+    await orch.run()
+    phases = [c["phase"] for c in calls]
+    assert phases.count("verify-r1") == MAX_VERIFIER_TURNS
+    assert "verify-r1-wrapup" in phases
+    forced = [c for c in calls if c["phase"] == "verify-r1-verdict"]
+    assert len(forced) == 1
+    assert forced[0]["tool_choice"] == "none" and forced[0]["effort"] == "high"
+    assert "[FORCED VERDICT]" in forced[0]["last_user"]
+    fix_calls = [c for c in calls if c["phase"] == "fix-r1-register"]
+    assert len(fix_calls) == cfg.max_register_fix_turns == 12
+    assert "SCOPE: REGISTER_ONLY" in fix_calls[0]["last_user"]
+    assert "Do NOT re-run design optimization" in fix_calls[0]["last_user"]
+    assert "fix-r1" not in phases
+    assert any("scope=register_only" in lg for lg in sess.logs)
+
+    # B. Forced verdict reports a hard-cap exceedance under REGISTER_ONLY -> FULL fix.
+    cfg_b = HarnessConfig.from_env({
+        "MODEL_NAME": "gemini-4-neon",
+        "MODEL_BASE_URL": "http://mock/v1",
+        "AEGIS_MAX_FIX_TURNS": "5",
+    })
+    calls_b: list[dict[str, Any]] = []
+    full_verdict = (
+        "VERDICT: FAIL\nSCOPE: REGISTER_ONLY\nDEFECTS:\n"
+        "- [CRITICAL G-GATE] annual water use 12,609 kgal exceeds the 12,600 kgal hard allocation cap.\n"
+    )
+    sess_b = FakeSession(instruction=instr, time_left_sec=3600.0)
+    orch_b = AegisOrchestrator(sess_b, cfg_b, llm=_v31_make_llm(cfg_b, calls_b, verify_mode="cap", forced_text=full_verdict))  # type: ignore[arg-type]
+    await orch_b.run()
+    phases_b = [c["phase"] for c in calls_b]
+    assert phases_b.count("fix-r1") == 5
+    assert "fix-r1-register" not in phases_b
+    assert any("scope=full" in lg for lg in sess_b.logs)
+
+    # C. Forced verdict still empty -> review stops with explicit log (never silent).
+    calls_c: list[dict[str, Any]] = []
+    sess_c = FakeSession(instruction=instr, time_left_sec=3600.0)
+    orch_c = AegisOrchestrator(sess_c, cfg, llm=_v31_make_llm(cfg, calls_c, verify_mode="cap", forced_text=""))  # type: ignore[arg-type]
+    await orch_c.run()
+    phases_c = [c["phase"] for c in calls_c]
+    assert "verify-r1-verdict" in phases_c
+    assert not any(p.startswith("fix-r1") for p in phases_c)
+    assert any("even after forced wrap-up" in lg for lg in sess_c.logs)
+
+    # D. Natural explicit PASS (exact seismic text) -> no forced verdict, no fix round.
+    calls_d: list[dict[str, Any]] = []
+    sess_d = FakeSession(instruction=instr, time_left_sec=3600.0)
+    orch_d = AegisOrchestrator(sess_d, cfg, llm=_v31_make_llm(cfg, calls_d, verify_mode="pass"))  # type: ignore[arg-type]
+    await orch_d.run()
+    phases_d = [c["phase"] for c in calls_d]
+    assert "verify-r1" in phases_d
+    assert "verify-r1-verdict" not in phases_d
+    assert not any(p.startswith("fix-r1") for p in phases_d)
+    assert any("verifier round 1 PASSED" in lg for lg in sess_d.logs)
+
+  asyncio.run(_run())

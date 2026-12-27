@@ -48,6 +48,7 @@ MAX_TRIVIAL_TURNS = 25
 HARD_WRAPUP_LEAD_TURNS = 15
 MIN_VERIFIER_TIME_SEC = 300.0
 WRAPUP_MAX_SEC = 90.0
+MAX_FORCED_VERDICT_SEC = 120.0
 EARLY_CHECKPOINT_ELAPSED_SHARE = 0.25
 EARLY_CHECKPOINT_MAX_ELAPSED_SEC = 35 * 60.0
 EARLY_CHECKPOINT_TURN = 40
@@ -76,10 +77,69 @@ VERDICT_DEFECT_RE = re.compile(
     r"|\b(?:FAIL(?:ED|S)?|DEFECT(?:S)?|CRITICAL\s+ROW\s+MISSING|BLOCKER)\b",
     re.I,
 )
+# Zero/negated defect clauses scrubbed BEFORE defect matching. Applied to
+# markdown-stripped text, allowing up to 4 intervening words before the verb
+# ("All [CRITICAL G-GATE] checks were independently verified").
 VERDICT_NEGATED_RE = re.compile(
-    r"\b(?:0|zero|no|none|without)\s+(?:\w+\s+){0,3}(?:critical\s+(?:g-gate\s+)?)?(?:defects?|fail(?:ed|ure|ures|s)?|blockers?|issues?)"
-    r"|\ball\s+(?:\[?critical(?:\s+g-gate)?\]?\s+)?(?:\w+\s+){0,2}(?:checks?|gates?|items?|deliverables?)\s+(?:pass(?:ed|ing)?|verified|clear|met|satisfied)\b"
+    r"\b(?:0|zero|no|none|without)\s+(?:[\w-]+\s+){0,3}?"
+    r"(?:\[?critical(?:\s+g-gate)?\]?\s+)?"
+    r"(?:defects?|fail(?:ed|ure|ures|s)?|blockers?|issues?)\b"
+    r"|\ball\s+(?:\[?critical(?:\s+g-gate)?\]?\s+)?(?:[\w/&()-]+,?\s+){0,8}?"
+    r"(?:checks?|gates?|items?|requirements?|deliverables?|criteria)\s+"
+    r"(?:[\w-]+\s+){0,4}?"
+    r"(?:pass(?:ed|es|ing)?|verified|clear(?:ed)?|met|satisfied|resolved|confirmed)\b"
+    r"|\b(?:confirmed|verified|validated|satisfie[sd]|passe[sd])\s+(?:that\s+)?all\s+"
+    r"\[?critical(?:\s+g-gate)?\]?"
     r"|\bno\s+\[?critical(?:\s+g-gate)?\]?\s+(?:defects?|issues?|failures?|blockers?)",
+    re.I,
+)
+_MARKDOWN_EMPHASIS_RE = re.compile(r"[`*_]+")
+_VERDICT_LABEL = r"(?:#+\s*)?(?:overall\s+)?(?:final\s+)?(?:verdict|status|result)\s*[:=\-—–]\s*"
+EXPLICIT_PASS_LINE_RE = re.compile(
+    r"^\s*(?:#+\s*)?(?:overall\s+)?(?:final\s+)?verdict\s*[:=\-—–]\s*PASS(?:ED)?\b",
+    re.I | re.M,
+)
+EXPLICIT_FAIL_LINE_RE = re.compile(
+    rf"^\s*{_VERDICT_LABEL}(?:FAIL(?:ED|S)?|REJECT(?:ED)?|NOT\s+PASS(?:ED)?|DEFECTS?\s+FOUND)\b",
+    re.I | re.M,
+)
+FIRST_LINE_PASS_RE = re.compile(rf"^(?:{_VERDICT_LABEL})?PASS(?:ED)?(?:\b|$)", re.I)
+FIRST_LINE_FAIL_RE = re.compile(rf"^(?:{_VERDICT_LABEL})?FAIL(?:ED|S)?(?:\b|$)", re.I)
+# Un-negated defect bullets that override an explicit PASS header.
+DEFECT_LINE_RE = re.compile(
+    r"^\s*(?:[-•>]|\d+[.)])?\s*(?:\[\s*CRITICAL\b|CRITICAL\s+G-GATE\b|BLOCKER\b"
+    r"|FAIL(?:ED|S|URE)?\b|DEFECTS?\s+(?:found|identified|remain))"
+    r"|CRITICAL\s+ROW\s+MISSING"
+    r"|[:=—–]\s*FAIL(?:ED|S)?\b"
+    r"|\s-\s+FAIL(?:ED|S)?\b",
+    re.I,
+)
+SCOPE_LINE_RE = re.compile(
+    r"^\s*(?:#+\s*)?(?:fix\s+)?scope\s*[:=\-—–]\s*(register[\s_-]*only|full|none)\b",
+    re.I | re.M,
+)
+# Fallback defect-scope classifier vocabularies (generic, task-agnostic).
+REGISTER_DEFECT_RE = re.compile(
+    r"regist|citation|\bcite[sd]?\b|clause|transcri|traceab|verbatim"
+    r"|source\s+doc|document\s+id|\brow\b|packed|atomic"
+    r"|cross-?(?:document|file|table)|agree(?:ment)?|reconcil|mismatch"
+    r"|metadata|caption|typo",
+    re.I,
+)
+DESIGN_DEFECT_RE = re.compile(
+    r"exceed|overrun|over\s+(?:the\s+)?(?:hard\s+)?(?:cap|limit|budget|allocation)"
+    r"|clash|\bDCR\s*[>≥]|undersiz|insufficient\s+capacity|unsafe|geometr"
+    r"|re-?design|resiz|re-?optimi|out\s+of\s+(?:the\s+)?band"
+    r"|outside\s+(?:the\s+)?(?:allowed\s+)?(?:band|range|limit)"
+    r"|violat\w*\s+(?:the\s+)?(?:hard|G-?\d|gate|limit|cap)"
+    r"|fails?\s+(?:the\s+)?(?:hard|G-?\d|gate|check|design)"
+    r"|missing\s+(?:deliverable|file|output)|not\s+(?:compliant|feasible)",
+    re.I,
+)
+STRONG_DESIGN_DEFECT_RE = re.compile(
+    r"exceed|overrun|over\s+(?:the\s+)?(?:hard\s+)?(?:cap|limit|budget|allocation)"
+    r"|clash|\bDCR\s*[>≥]|undersiz|out\s+of\s+(?:the\s+)?band"
+    r"|outside\s+(?:the\s+)?(?:allowed\s+)?(?:band|range)",
     re.I,
 )
 
@@ -116,16 +176,21 @@ You are a **Licensed Professional Engineer (Phase 2 — Execution)** solving an 
    - **Exact Unrounded Subtotals & Confirmed-vs-Ambiguous Reconciliation**: NEVER round intermediate line items before summing subtotals — carry full precision through intermediate calculations and apply specification rounding ONLY at final summary/bond/total lines. Keep ambiguous or unverified scope/methodology assumptions (where governing inputs are missing) as clearly quantified sensitivity flags rather than silently overwriting confirmed baseline line items.
    - **Tier 1 — Deterministic Discrete Code/Catalog Sizing (`DCR <= 1.00`)**: For discrete standard catalog selections (conductors, pipes, equipment sizes, permitted routing/conveyance methods) governed by deterministic code formulas/tables, strictly satisfy every hard limit (`DCR <= 1.00` using exact code-derated capacities) and **optimize total cost/objective across ALL project-permitted methods and materials** — NEVER reject a strictly code-compliant lower-cost catalog size or permitted method purely to chase an artificial `90%` utilization cap!
    - **Tier 2 — Outer Physical Envelopes & Continuous-Physics Buffers**: Always check clearances/separations from **outer physical solid/trench/conduit/equipment envelopes** (never centerlines) with a positive geometric margin above hard minimum separations; reserve `5–10%` capacity/response buffers (`DCR <= 0.90–0.95`) strictly for continuous-physics calculations sensitive to modeling/discretization (geotechnical bearing/uplift, structural drift/deflection, thermal/hydraulic PDEs); use **conservative endpoint-inclusive fencepost counts** (`ceil(L/s) + 1` whenever connectors/supports are required at both panel/member ends); enforce **strict sub-interval band inclusion** (`[declared_min, declared_max] ⊆ [spec_min, spec_max]`); verify ALL environmental/effluent/chemical/material-compatibility permit limits; verify **groundwater/buoyancy/submerged-unit-weight corrections** in geotechnical bearing and uplift calculations so reported allowable capacities never exceed groundwater-corrected values (and explicitly cite & justify every adopted governing parameter in `design_basis.md`); and **leave a `2–5 mm` physical clearance gap between adjacent extruded MEP/solid segments (zero `>0 mm` penetration AND zero `0.000 mm` exact coplanar face contact, which triangle-mesh BVH clash checkers flag as hard clashes, while staying well within connectivity tolerances)**!
+   - **Hard Caps, Operating Bands & Transcription Integrity**:
+     - Hard allocation / budget / emission / capacity / resource caps are **strict ceilings**: NEVER optimize past a hard cap even by `0.01%`. When optimizing a simulated or aggregated quantity toward a hard cap, target a strict compliance margin (e.g. `<= 99.5%` of the cap) and report the exact computed value vs the cap. (Deterministic discrete code checks still follow Tier 1: exact `DCR <= 1.00`.)
+     - Every specified operating / process / chemistry band (pH, temperature, pressure, concentration, velocity) must lie strictly inside ONE governing allowed band — never straddle, widen, or merge bands beyond the allowed limits.
+     - Cross-check every transcribed metadata value (units, ambient/design conditions, load/resistance factors, years/revisions, document IDs, clause numbers) against the source document so column/row/year transcription errors never reach a deliverable.
 3. **Clause-First Document-to-Register Traceability & Atomic Constraint-Register Rule**: Whenever a deliverable includes a constraint register, compliance matrix, or schedule register, build it **clause-first across 100% of active governing documents BEFORE expanding repetitive lookup-table rows** — verify 100% traceability across EVERY active criteria/RFP/spec/addendum/drawing-note document, geometric/footprint/parapet/opening/elevation parameter, as-built deviation, superseded-document exclusion, procurement/stock limit, code/load input, and deliverable format rule. Missing even one governing row can zero `G` even when the physical design satisfies it. Strictly follow all atomic register rules:
    - **One atomic numeric limit per row**: NEVER pack multiple distinct numeric limits or counts into a single register row (packed rows trigger automated numeric-contradiction checks and void the entire row — split every distinct limit into its own row!).
    - **Cite literal printed code coefficients & equation constants verbatim**: Preserve the exact printed coefficient, factor, or equation constant from the governing clause (never substitute prose-only paraphrases or derived-only pressures/forces).
+   - **Primary-Source Traceability & Atomic Row Rule**: Always cite the **primary governing workspace document** directly in the `document` column (never cite a secondary quoting document when the primary document is in the workspace), and keep every row atomic (one governing requirement, primary doc + exact clause/section/table/`Pset_*`, explicit numeric value + units).
    - **Per-document clause attribution**: Log every governing criteria/specification clause under its own document ID and clause number (do not rely solely on a drawing note when a criteria spec also enforces it).
    - **Primary member + connection capacities**: Explicitly log primary member capacities alongside splice/connection/anchorage limits.
    - **Register Row-Cap Triage**: When trimming an atomic constraint register to fit a row cap (e.g., `<= 150` rows), ALWAYS preserve compact numeric clauses from primary governing criteria/code documents FIRST and drop redundant administrative/transmittal/prose/lookup-table rows first.
 4. **Deterministic Tools, Cross-Table Reconciliation & Multimodal Inspection**:
    - Use `inspect_pdf` and `render_pdf_page` (with high-DPI crops) to visually inspect dense drawings, schedules, legends, and callouts — never guess from unreadable text alone.
    - Use `bash` with Python (`numpy`/`scipy`/`sympy`/`pint`) for parametric calculations and `verify_units_math` for dimensional sanity checks.
-   - **Mandatory Pre-Exit Audit Gate**: Before finishing Phase 2, ALWAYS run the deterministic audits applicable to your deliverables: `audit_tables_reconcile` (verifying 100% key-set equality across locations/takeoff/BOM/schedules, `1×` parent enclosure vs `k×` sub-device multiplicities, line arithmetic, and totals), `audit_constraint_register` (100% active governing-document coverage, row cap, zero packed multi-limit rows), `audit_ifc` (true triangle-mesh BVH clash check across ALL classes for `0.1 mm` micro-overlaps & `0.000 mm` coplanar contact, clearances, and `Pset_*`), `audit_dxf`, `audit_xlsx` (zero `#REF!`/`#DIV/0!`/`#VALUE!`/`#NAME?`/`#N/A`), `audit_docx`, and `audit_zip`!
+   - **Mandatory Pre-Exit Audit Gate**: Before finishing Phase 2 (and after ANY fix round), whenever a constraint register or multi-file calculation package exists, ALWAYS run `audit_constraint_register` and `audit_tables_reconcile`, plus the other deterministic audits applicable to your deliverables: `audit_constraint_register` (100% active governing-document coverage, row cap, zero packed multi-limit rows — resolve ALL high-precision findings: `uncovered_docs`, `citation_mismatches`, `secondary_cross_ref`, and relevant `uncovered_ifc_psets`; treat `advisory_uncited_candidates` strictly as a **selective checklist**, registering ONLY genuinely governing project requirements and NEVER superseded / adjacent-parcel / distractor files!), `audit_tables_reconcile` (verifying 100% key-set equality across locations/takeoff/BOM/schedules, `1×` parent enclosure vs `k×` sub-device multiplicities, line arithmetic, and totals), `audit_ifc` (true triangle-mesh BVH clash check across ALL classes for `0.1 mm` micro-overlaps & `0.000 mm` coplanar contact, clearances, and `Pset_*`), `audit_dxf`, `audit_xlsx` (zero `#REF!`/`#DIV/0!`/`#VALUE!`/`#NAME?`/`#N/A`), `audit_docx`, and `audit_zip`!
 5. **Live World-App Resilience**: If live MCP servers exist, consult them for authoritative project records and complete all required writebacks/updates using `read -> compare -> write -> readback` verification. If an endpoint returns 401/403, NEVER abort — inspect workspace files, emails, env vars, or `/tmp/apps_start.log` to recover credentials or proceed with all achievable deliverables.
 6. **Early Checkpoint Deliverable**: Write and verify a complete, valid v1 of all required deliverables early BEFORE spending remaining time optimizing. Never let a timeout leave missing deliverables!
 7. **Rubric-Ready Final Summary**: End with a clear, structured engineering summary listing every deliverable path, key verified numerical results with units, hard-gate compliance checks, deterministic audit tool outcomes, and live-app updates performed (your final message is read by graders!)."""
@@ -143,27 +208,60 @@ Do NOT create or modify any files.
 
 ### Adversarial Audit Checklist (Strict Priority Order)
 1. **Deterministic Audit Tools First (Run Immediately!)**:
-   - Run `audit_zip` (archive integrity, required paths, zero-byte/symlink check), `audit_xlsx` (zero `#REF!`/`#DIV/0!`/`#VALUE!`/`#NAME?`/`#N/A`, live formulas intact), `audit_docx`, `audit_dxf`, **`audit_tables_reconcile`** (cross-reconcile linked CSV/XLSX/MD deliverables for 100% key-set equality, verify assigned assemblies/materials against governing specification legality tables, `1×` parent enclosure vs `k×` sub-device multiplicities, line arithmetic, and summary totals), and **`audit_constraint_register`** (100% active governing-document coverage, row cap, zero packed multi-limit rows).
+   - Run `audit_zip` (archive integrity, required paths, zero-byte/symlink check), `audit_xlsx` (zero `#REF!`/`#DIV/0!`/`#VALUE!`/`#NAME?`/`#N/A`, live formulas intact), `audit_docx`, `audit_dxf`, **`audit_tables_reconcile`** (cross-reconcile linked CSV/XLSX/MD deliverables for 100% key-set equality, verify assigned assemblies/materials against governing specification legality tables, `1×` parent enclosure vs `k×` sub-device multiplicities, line arithmetic, and summary totals), and **`audit_constraint_register`** (100% active governing-document coverage, row cap, zero packed multi-limit rows — flag ALL high-precision findings: `uncovered_docs`, `citation_mismatches`, `secondary_cross_ref`, and relevant `uncovered_ifc_psets`; treat `advisory_uncited_candidates` strictly as a **selective checklist**, flagging ONLY genuinely governing project requirements and NEVER superseded / adjacent-parcel / distractor files).
    - For IFC/MEP deliverables, run `audit_ifc` and verify schema validity, exact `Pset_*` names/values, elevation/headroom clearances, connectivity, and **ZERO clashes, ZERO sub-mm (`>= 0.1 mm`) solid overlaps, AND ZERO `0.000 mm` exact coplanar face contact** across ALL physical classes — verify adjacent extruded MEP/solid segments leave a **`2–5 mm` physical clearance gap** (zero `>0 mm` penetration AND zero `0.000 mm` exact coplanar face contact, which triangle-mesh BVH clash checkers flag as hard clashes, while staying well within connectivity tolerances)!
 2. **Operating-Stage, Construction-Stage & Outer-Envelope Clearances**:
    - Independently verify ALL governing stages — erection vs service, bypassed vs online equipment at turnover/commissioning, drained vs undrained, groundwater/buoyancy/submerged-unit-weight bearing & uplift corrections (ensuring reported allowable capacities never exceed groundwater-corrected values and every adopted governing parameter is explicitly cited & justified in `design_basis.md`), and gravity vs combined lateral/wind/seismic.
    - Verify geometric clearances and separations from **outer physical envelopes** (ductbank/trench/conduit/equipment edges, never centerlines) against every obstacle!
 3. **Permit / Effluent / Chemical / Band Inclusion & Exact Reported Demands**:
    - Verify strict sub-interval band inclusion (`[declared_min, declared_max] ⊆ [spec_min, spec_max]`) and ALL environmental/effluent/chemical/material-compatibility permit limits.
+   - **Hard-Cap Check**: Independently recompute every quantity governed by a hard allocation / budget / emission / capacity / resource cap. Flag ANY value exceeding a hard cap (even by `0.01%`) as `[CRITICAL G-GATE]`, and flag any value within `0.5%` of a hard cap unless your exact recomputation proves it is at or below the cap.
+   - **Single-Band Rule**: Flag any operating / process / chemistry band that straddles or widens beyond a single governing allowed band.
+   - **Transcription Integrity**: Cross-check transcribed metadata (units, ambient/design conditions, load/resistance factors, years/revisions, document IDs, clause numbers) against the source documents.
    - Independently recompute reported demand and governing-scenario columns via Python (`bash`) or `verify_units_math` — reject conservative envelope substitutes written into exact demand columns or misidentified governing scenarios!
    - **Unrounded Subtotals & Confirmed-vs-Ambiguous Reconciliation**: Verify intermediate line items were NOT prematurely rounded before summing subtotals (apply spec rounding only at final summary/bond lines), and flag any ambiguous/unverified scope or methodology overwrite of a confirmed baseline line item (such items belong as clearly quantified sensitivity flags, not silent headline overrides).
 4. **Two-Tier Margin & Cost-Optimality Check**:
    - **Tier 1 (Discrete code/catalog sizing)**: Verify every hard limit is strictly satisfied (`DCR <= 1.00`), AND flag self-imposed over-design (e.g., rejecting a strictly code-compliant lower-cost alignment/size purely for an artificial `90%` utilization cap) when substantial cost savings are left on the table!
    - **Tier 2 (Continuous physics & fenceposts)**: Flag fragile margins (`DCR > 0.95`) on continuous geotech/drift/PDE calculations that risk `G=0` under slight re-derivation differences, and verify conservative endpoint-inclusive fencepost counts (`ceil(L/s) + 1`) where required.
 5. **100% Clause-First Atomic Constraint-Register Recall & Live World-App Consistency**:
-   - Audit recall across EVERY active governing input document, geometric/footprint/parapet/opening/elevation parameter, as-built deviation, superseded-document exclusion, procurement/stock limit, and code/load rule, AND enforce all **Atomic Constraint-Register Rules**: (a) **one atomic numeric limit per row** (flag packed multi-limit rows as `[CRITICAL G-GATE]`), (b) **literal printed code coefficients & equation constants verbatim** (reject prose-only or derived-only substitutes), (c) **per-document clause attribution** under each governing spec's own document ID & clause number, (d) **primary member capacities logged alongside connection/splice/anchorage limits**, and (e) **row-cap triage** (confirm compact numeric clauses from primary governing criteria/code documents were preserved over redundant administrative/transmittal/prose/table rows).
+   - Audit recall across EVERY active governing input document, geometric/footprint/parapet/opening/elevation parameter, as-built deviation, superseded-document exclusion, procurement/stock limit, and code/load rule, AND enforce all **Atomic Constraint-Register & Primary-Source Traceability Rules**: (a) **one atomic numeric limit per row** with explicit numeric value + units (flag packed multi-limit rows as `[CRITICAL G-GATE]`), (b) **literal printed code coefficients & equation constants verbatim** (reject prose-only or derived-only substitutes), (c) **primary-source traceability & per-document clause attribution** — always cite the **primary governing workspace document** directly in the `document` column (never cite a secondary quoting document when the primary document is in the workspace) under its own document ID & exact clause/table/`Pset_*`, (d) **primary member capacities logged alongside connection/splice/anchorage limits**, and (e) **row-cap triage** (confirm compact numeric clauses from primary governing criteria/code documents were preserved over redundant administrative/transmittal/prose/table rows).
    - If MCP apps are active, verify live records were read accurately and required register/ticket/wiki/email writebacks were persisted.
 
-### Disciplined Verdict Rule (HARD RULE)
-- If ALL `[CRITICAL G-GATE]` physical, reconciliation, reported-value, sub-mm clash, operating-stage, permit/band, and register-completeness checks PASS, reply starting on line 1 with strictly:
-  `PASS`
+### Structured Verdict Format & Disciplined Verdict Rule (HARD RULE)
+Your final reply (no tool calls) MUST start with exactly these three labelled lines:
+```
+VERDICT: PASS | FAIL
+SCOPE: NONE | REGISTER_ONLY | FULL
+DEFECTS:
+- <prioritized defect list, or `- none`>
+```
+- `VERDICT: PASS` (with `SCOPE: NONE`) only if ALL `[CRITICAL G-GATE]` physical, reconciliation, reported-value, hard-cap, sub-mm clash, operating-stage, permit/band, and register-completeness checks pass.
+- `SCOPE: REGISTER_ONLY` when EVERY defect is confined to constraint-register rows, source/clause/table citations, or cross-document transcription/table agreement — i.e., you verified the design, geometry, calculations, and every hard limit as compliant, so the fix must NOT touch the engineering design.
+- `SCOPE: FULL` when ANY defect involves design parameters, geometry/clashes, calculations, a hard-limit/cap/band violation, or a missing/invalid deliverable.
 - **NEVER reject or trigger a fix round solely for cosmetic wording, prose tone, minor formatting polish, or ungrounded external-code purism against project-permitted catalogue options!**
-- Only when genuine `[CRITICAL G-GATE]` defects or material quantitative/rubric omissions exist, reply with a concise, prioritized defect list starting with `[CRITICAL G-GATE]` items, citing exact governing document/clause, exact file paths, measured vs expected values, and exact non-destructive fixes needed."""
+- For `VERDICT: FAIL`, list concise, prioritized defects starting with `[CRITICAL G-GATE]` items, citing exact governing document/clause, exact file paths, measured vs expected values, and exact non-destructive fixes needed."""
+
+
+FORCED_VERDICT_PROMPT = """\
+[FORCED VERDICT] Your peer review ended without an explicit verdict. Stop calling tools now. Based on everything you have verified so far, reply IMMEDIATELY in exactly this format:
+VERDICT: PASS | FAIL
+SCOPE: NONE | REGISTER_ONLY | FULL
+DEFECTS:
+- <prioritized defects starting with [CRITICAL G-GATE] items, each citing governing document/clause, file path, measured vs expected value, and the exact non-destructive fix — or `- none`>
+Use SCOPE: REGISTER_ONLY only when every defect is confined to constraint-register rows, source/clause citations, or cross-document transcription/table agreement; use SCOPE: FULL for any design, geometry, calculation, hard-cap/band, or deliverable defect. Flag any hard-cap exceedance (even 0.01%) as [CRITICAL G-GATE]."""
+
+REGISTER_FIX_PROMPT = """\
+## Independent Peer Review Findings (Round {round_idx}) — SCOPE: REGISTER_ONLY
+An independent reviewer verified the engineering design, geometry, calculations, and hard limits, and raised ONLY documentation / traceability findings:
+
+{verdict}
+
+### Register-Scoped Fix Discipline (MANDATORY)
+1. **Do NOT re-run design optimization / search scripts and do NOT change design parameters, selections, geometry, quantities, or costs.** Edit ONLY constraint-register rows, source/clause/table citations, and transcribed values (then regenerate any archive that packages them).
+2. Follow the **Primary-Source Traceability & Atomic Row** rule: always cite the **primary governing workspace document** directly in the `document` column (never a secondary quoting document when the primary document is in the workspace), and keep each row atomic (one governing requirement, primary doc + exact clause/section/table/`Pset_*`, explicit numeric value + units); correct every wrong citation against the cited source document.
+3. When a transcribed value disagrees between files, correct the transcription to match the governing source and the computed design — never alter the design to match a typo.
+4. Re-run `audit_constraint_register` — resolve ALL high-precision findings (`uncovered_docs`, `citation_mismatches`, `secondary_cross_ref`, relevant `uncovered_ifc_psets`), and treat `advisory_uncited_candidates` strictly as a **selective checklist** (register ONLY genuinely governing project requirements, NEVER superseded / adjacent-parcel / distractor files!) — plus `audit_tables_reconcile` and `audit_zip`/`audit_xlsx` on repackaged files, then reply with your updated final engineering summary.
+You have at most {max_turns} tool turns for this register-scoped fix."""
 
 
 def is_trivial_task(
@@ -184,30 +282,107 @@ def is_trivial_task(
   )
 
 
-def _is_pass_verdict(verdict: str, *, hit_deadline: bool = False) -> bool:
-  """Parses Phase-3 Verifier verdict strictly without false-pass or false-fail."""
-  if not verdict or not verdict.strip():
-    return False
-  text = verdict.strip()
-  # Strip explicit zero/negated defect clauses ("0 defects", "no failed gates",
-  # "all [CRITICAL G-GATE] checks verified") before checking defect markers!
-  scrubbed = VERDICT_NEGATED_RE.sub(" ", text)
-  if VERDICT_DEFECT_RE.search(scrubbed):
-    return False
-  if hit_deadline and not text.upper().startswith(("PASS", "**PASS", "VERDICT: PASS")):
-    return False
-  cleaned = text.strip("*_`. \r\n\t").upper()
-  if cleaned == "PASS":
-    return True
-  first_line = next(
-      (ln.strip("*_`. \t").upper() for ln in text.splitlines() if ln.strip()),
-      "",
+def _strip_markdown(text: str) -> str:
+  """Removes markdown emphasis/code markers (`` ` ``, `*`, `_`) before verdict regexes."""
+  return _MARKDOWN_EMPHASIS_RE.sub("", text or "")
+
+
+def _first_verdict_line(text: str) -> str:
+  for ln in text.splitlines():
+    cleaned = ln.strip().lstrip("#").strip().strip(". \t")
+    if cleaned:
+      return cleaned
+  return ""
+
+
+def _has_explicit_pass(text: str) -> bool:
+  return bool(
+      FIRST_LINE_PASS_RE.match(_first_verdict_line(text))
+      or EXPLICIT_PASS_LINE_RE.search(text)
   )
-  if first_line == "PASS":
-    return True
-  if re.match(r"^(?:VERDICT\s*:\s*|STATUS\s*:\s*)?PASS(?:\b|[\s—:.-]|$)", first_line):
-    return True
-  return False
+
+
+def _has_explicit_fail(text: str) -> bool:
+  return bool(
+      FIRST_LINE_FAIL_RE.match(_first_verdict_line(text))
+      or EXPLICIT_FAIL_LINE_RE.search(text)
+  )
+
+
+def _has_explicit_verdict(verdict: str) -> bool:
+  """True iff the verifier emitted an explicit PASS/FAIL verdict line."""
+  text = _strip_markdown(verdict).strip()
+  return bool(text) and (_has_explicit_pass(text) or _has_explicit_fail(text))
+
+
+def _is_pass_verdict(verdict: str, *, hit_deadline: bool = False) -> bool:
+  """Markdown-safe Phase-3 verdict parser (no false-pass, no false-fail).
+
+  1. Markdown emphasis is stripped before any regex runs.
+  2. An explicit `VERDICT: FAIL` (or first line `FAIL`) always fails.
+  3. An explicit leading `PASS` / `VERDICT: PASS` line is authoritative unless an
+     un-negated defect bullet (`[CRITICAL G-GATE] ...`, `...: FAIL`) appears.
+  4. Without an explicit PASS header, the verdict never passes.
+  """
+  del hit_deadline  # explicit-verdict rules apply identically at deadlines
+  text = _strip_markdown(verdict).strip()
+  if not text:
+    return False
+  if _has_explicit_fail(text):
+    return False
+  if not _has_explicit_pass(text):
+    return False
+  for ln in text.splitlines():
+    scrubbed = VERDICT_NEGATED_RE.sub(" ", ln)
+    if DEFECT_LINE_RE.search(scrubbed):
+      return False
+  return True
+
+
+def _defect_lines(verdict: str) -> list[str]:
+  """Extracts candidate defect lines (bullets / numbered / CRITICAL) from a verdict."""
+  out: list[str] = []
+  for raw in _strip_markdown(verdict).splitlines():
+    ln = raw.strip()
+    if not ln or SCOPE_LINE_RE.match(ln):
+      continue
+    if re.match(r"^(?:#+\s*)?(?:verdict|defects?|status)\s*[:=\-—–]?\s*(?:pass|fail|none)?\s*$", ln, re.I):
+      continue
+    scrubbed = VERDICT_NEGATED_RE.sub(" ", ln)
+    if re.match(r"^(?:[-•>]|\d+[.)])\s+", scrubbed) or re.search(
+        r"\[?\s*CRITICAL\b", scrubbed, re.I
+    ):
+      if re.fullmatch(r"(?:[-•>]|\d+[.)])\s*(?:none|n/?a)\.?", scrubbed.strip(), re.I):
+        continue
+      out.append(scrubbed)
+  return out
+
+
+def _classify_fix_scope(verdict: str) -> str:
+  """Returns `"register_only"` or `"full"` for a failing verifier verdict.
+
+  Honors an explicit `SCOPE:` line, with a safety override to `full` when any
+  defect describes a hard-limit exceedance, clash, or band violation. Falls
+  back to a conservative vocabulary classifier (default `full`).
+  """
+  text = _strip_markdown(verdict)
+  lines = _defect_lines(verdict)
+  m = SCOPE_LINE_RE.search(text)
+  if m:
+    declared = re.sub(r"[^a-z]", "", m.group(1).lower())
+    if declared == "registeronly":
+      if any(STRONG_DESIGN_DEFECT_RE.search(ln) for ln in lines):
+        return "full"
+      return "register_only"
+    if declared == "full":
+      return "full"
+  if not lines:
+    return "full"
+  if any(DESIGN_DEFECT_RE.search(ln) for ln in lines):
+    return "full"
+  if all(REGISTER_DEFECT_RE.search(ln) for ln in lines):
+    return "register_only"
+  return "full"
 
 
 def _compute_finish_margin(total_sec: float | None, configured: float) -> float:
@@ -349,6 +524,7 @@ class ConversationResult:
   text: str
   turns: int
   hit_deadline: bool = False
+  hit_turn_cap: bool = False
 
 
 class AegisOrchestrator:
@@ -773,7 +949,9 @@ class AegisOrchestrator:
             reason=f"Step limit ({max_turns}) reached for {phase}.",
             update_final=update_final,
         )
-        return ConversationResult(text=text, turns=turns, hit_deadline=False)
+        return ConversationResult(
+            text=text, turns=turns, hit_deadline=False, hit_turn_cap=True
+        )
 
       # Mandatory [HARD WRAP-UP] directive when approaching max_turns, soft token cap, or soft USD cap
       turns_near_cap = (
@@ -1212,6 +1390,67 @@ class AegisOrchestrator:
       self.session.final_message = text
     return text or (self.session.final_message if update_final else "")
 
+  async def _force_verifier_verdict(
+      self,
+      *,
+      messages: list[dict[str, Any]],
+      tools: list[dict[str, Any]] | None,
+      prior_text: str,
+      verify_effort: str | None,
+      round_idx: int,
+  ) -> str:
+    """Forces ONE tool-less structured verdict turn (<=120 s, high effort)."""
+    left = self.session.time_left()
+    if left is not None and left < self.finish_margin + 30.0:
+      await self.session.log(
+          f"aegis: no time ({int(left)}s) to force verifier round {round_idx} verdict"
+      )
+      return ""
+    effort = verify_effort
+    if not self.cfg.spec.no_mid_convo_effort_change:
+      effort = select_effort(self.cfg.spec, "verdict", self.cfg) or verify_effort
+    prompt = FORCED_VERDICT_PROMPT
+    if prior_text.strip():
+      prompt += (
+          "\n\nYour earlier (non-conclusive) review notes:\n"
+          + prior_text.strip()[:6000]
+      )
+    forced_messages = list(messages)
+    _append_user_message(forced_messages, prompt)
+    if left is None:
+      budget = MAX_FORCED_VERDICT_SEC
+      reserve = 0.0
+    else:
+      budget = min(MAX_FORCED_VERDICT_SEC, max(10.0, left - self.finish_margin))
+      reserve = max(2.0, left - budget)
+    await self.session.log(
+        f"aegis: forcing structured verifier round {round_idx} verdict"
+        f" (effort={effort}, <= {int(budget)}s)"
+    )
+    try:
+      reply = await asyncio.wait_for(
+          self.llm.complete(
+              messages=forced_messages,
+              tools=tools or None,
+              session=self.session,
+              phase=f"verify-r{round_idx}-verdict",
+              effort=effort,
+              tool_choice="none",
+              reserve=reserve,
+              head="",
+          ),
+          timeout=budget + 5.0,
+      )
+      return visible_text(reply.text).strip()
+    except (taskbridge.Cancelled, asyncio.CancelledError):
+      raise
+    except (CutOff, OutOfTime, LLMError, asyncio.TimeoutError) as exc:
+      await self.session.log(
+          f"aegis: forced verifier verdict failed ({type(exc).__name__}:"
+          f" {str(exc)[:200]})"
+      )
+      return ""
+
   async def run(self) -> str:
     """Executes the full AEGIS-PLE workflow and returns the final message."""
     try:
@@ -1474,10 +1713,25 @@ class AegisOrchestrator:
           break
 
         verdict = verify_res.text.strip()
+        # Never silently skip Phase-3 review: force ONE structured verdict turn
+        # when the verifier is empty or capped out without an explicit verdict.
+        if not verdict or (
+            (verify_res.hit_turn_cap or verify_res.hit_deadline)
+            and not _has_explicit_verdict(verdict)
+        ):
+          forced = await self._force_verifier_verdict(
+              messages=verify_messages,
+              tools=verify_tools,
+              prior_text=verdict,
+              verify_effort=verify_effort,
+              round_idx=round_idx,
+          )
+          if forced:
+            verdict = forced
         if not verdict:
           await self.session.log(
               f"aegis: verifier round {round_idx} returned empty/inconclusive"
-              " verdict; stopping review"
+              " verdict even after forced wrap-up; stopping review"
           )
           break
         await self.session.log(
@@ -1497,20 +1751,31 @@ class AegisOrchestrator:
         # Snapshot pre-fix deliverables before Fix R1 so regressions can roll back cleanly!
         pre_snapshot = await self._snapshot_deliverables(round_idx, initial_files)
         pre_summary = summary
+        fix_scope = _classify_fix_scope(verdict)
+        await self.session.log(
+            f"aegis: fix round {round_idx} scope={fix_scope}"
+        )
 
-        # Send prioritized defect report back to Worker via `_append_user_message`
-        # (never creating consecutive `user` turns!) with strict non-destructive rules.
-        _append_user_message(
-            worker_messages,
-            (
+        if fix_scope == "register_only":
+          fix_phase = f"fix-r{round_idx}-register"
+          fix_max_turns = self.cfg.max_register_fix_turns
+          fix_text = REGISTER_FIX_PROMPT.format(
+              round_idx=round_idx,
+              verdict=verdict,
+              max_turns=fix_max_turns,
+          )
+        else:
+          fix_phase = f"fix-r{round_idx}"
+          fix_max_turns = self.cfg.max_fix_turns
+          fix_text = (
                 f"## Independent Peer Review Findings (Round {round_idx})\n"
                 f"An independent reviewer audited your deliverables and raised "
                 f"these findings:\n\n{verdict}\n\n"
                 "### Non-Destructive Fix Discipline (MANDATORY)\n"
                 "1. **Verify every finding against the actual governing project"
                 " documents/catalogue FIRST**: Fix genuine hard-gate (`G=0`)"
-                " defects, table/key mismatches, geometry clashes, and missing"
-                " register clauses.\n"
+                " defects, hard-cap/band violations, table/key mismatches,"
+                " geometry clashes, and missing register clauses.\n"
                 "2. **Project-Catalogue Precedence & Cost-Regression Guard**:"
                 " Do NOT blindly abandon a project-authorized catalogue item,"
                 " material, or method (or accept a `>5%` package cost increase)"
@@ -1525,17 +1790,20 @@ class AegisOrchestrator:
                 " applicable `audit_zip`/`audit_xlsx`/`audit_dxf`/`audit_ifc`"
                 " checks on ALL updated deliverables before replying with your"
                 " updated final engineering summary."
-            ),
-        )
+          )
+
+        # Send prioritized defect report back to Worker via `_append_user_message`
+        # (never creating consecutive `user` turns!) with strict non-destructive rules.
+        _append_user_message(worker_messages, fix_text)
         try:
           fix_res = await self._run_loop(
               messages=worker_messages,
               tools=worker_tools,
-              phase=f"fix-r{round_idx}",
+              phase=fix_phase,
               effort=solve_effort,
               read_only=False,
               stop_at_remaining=self.finish_margin,
-              max_turns=self.cfg.max_fix_turns,
+              max_turns=fix_max_turns,
               update_final=True,
               enable_checkpoint_nudge=False,
           )
