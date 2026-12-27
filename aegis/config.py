@@ -414,8 +414,8 @@ class HarnessConfig:
   max_register_fix_turns: int = 12
   solve_soft_input_tokens: int = 20_000_000
   solve_hard_input_tokens: int = 28_000_000
-  solve_soft_cost_usd: float = 20.0
-  solve_hard_cost_usd: float = 35.0
+  solve_soft_cost_usd: float = 14.0
+  solve_hard_cost_usd: float = 20.0
   mcp_direct_max_tools: int = 64
   mcp_direct_max_bytes: int = 25_000
   reasoning_effort_override: str | None = None
@@ -471,8 +471,15 @@ class HarnessConfig:
     )
     compact_at = get_int("COMPACT_AT_TOKENS", spec.default_compact_at)
 
-    soft_cost = get_float("AEGIS_SOLVE_SOFT_COST_USD", 20.0)
-    hard_cost = get_float("AEGIS_SOLVE_HARD_COST_USD", 35.0)
+    def get_cost(primary: str, legacy: str, default: float) -> float:
+      if source.get(primary, "").strip():
+        return get_float(primary, default)
+      if source.get(legacy, "").strip():
+        return get_float(legacy, default)
+      return default
+
+    soft_cost = get_cost("AEGIS_COST_SOFT_USD", "AEGIS_SOLVE_SOFT_COST_USD", 14.0)
+    hard_cost = get_cost("AEGIS_COST_HARD_USD", "AEGIS_SOLVE_HARD_COST_USD", 20.0)
     if soft_cost > 0 and hard_cost > 0 and hard_cost < soft_cost:
       hard_cost = soft_cost
 

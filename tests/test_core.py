@@ -3257,3 +3257,321 @@ def test_v31_forced_verifier_verdict_and_register_scoped_fix_round() -> None:
     assert any("verifier round 1 PASSED" in lg for lg in sess_d.logs)
 
   asyncio.run(_run())
+
+
+# ---------------------------------------------------------------------------
+# AEGIS-PLE v3.2 regression tests (Batch A2 forensics, board #344 / #345)
+# ---------------------------------------------------------------------------
+
+
+def test_v32_stream_stall_retry_cap_effort_stepdown_and_wire_accounting() -> None:
+  import aegis
+  from aegis.llm_client import MAX_STREAM_STALL_RETRIES, StreamCut
+
+  assert aegis.__version__ == "3.2.0"
+  assert MAX_STREAM_STALL_RETRIES == 2
+
+  # Default Pareto cost thresholds ($14 soft / $20 hard) + env overrides
+  cfg_def = HarnessConfig.from_env({"MODEL_NAME": "gemini-4-neon"})
+  assert cfg_def.solve_soft_cost_usd == 14.0
+  assert cfg_def.solve_hard_cost_usd == 20.0
+  cfg_env = HarnessConfig.from_env({
+      "MODEL_NAME": "gemini-4-neon",
+      "AEGIS_COST_SOFT_USD": "9.5",
+      "AEGIS_COST_HARD_USD": "15.0",
+  })
+  assert cfg_env.solve_soft_cost_usd == 9.5
+  assert cfg_env.solve_hard_cost_usd == 15.0
+
+  async def _run() -> None:
+    # 1. Consecutive stream stalls cap at 2 retries (3 total calls), step down
+    # reasoning_effort (xhigh -> high -> medium), AND record aborted wire tokens!
+    seen_efforts: list[str | None] = []
+
+    class _StallingStream(httpx.AsyncByteStream):
+      def __init__(self, partial: bytes) -> None:
+        self._partial = partial
+
+      async def __aiter__(self):
+        yield self._partial
+        # Stall longer than stream_idle_stall_sec (0.04s) without another chunk!
+        await asyncio.sleep(0.25)
+
+      async def aclose(self) -> None:
+        pass
+
+    def stall_handler(request: httpx.Request) -> httpx.Response:
+      body = json.loads(request.content.decode())
+      seen_efforts.append(body.get("reasoning_effort"))
+      partial = (
+          'data: {"choices":[{"delta":{"content":"' + ("Z" * 800) + '"},'
+          '"finish_reason":null}]}\n\n'
+      ).encode()
+      return httpx.Response(
+          200,
+          headers={"content-type": "text/event-stream"},
+          stream=_StallingStream(partial),
+      )
+
+    cfg = HarnessConfig.from_env({
+        "MODEL_NAME": "gemini-4-neon",
+        "MODEL_BASE_URL": "http://mock.local/v1",
+    })
+    sess = FakeSession()
+    llm = LLMClient(
+        cfg,
+        transport=httpx.MockTransport(stall_handler),
+        retry_waits=(0.01, 0.01, 0.01, 0.01, 0.01),
+        stream_idle_stall_sec=0.04,
+    )
+    try:
+      try:
+        await llm.complete(
+            messages=[{"role": "user", "content": "Analyze " + ("A" * 4000)}],
+            tools=None,
+            session=sess,
+            phase="fix-r1",
+            effort="xhigh",
+        )
+        raise AssertionError("expected StreamCut after 2 stall retries")
+      except StreamCut as exc:
+        assert exc.stalled is True
+        assert "stalled" in str(exc).lower()
+    finally:
+      await llm.aclose()
+
+    # 1 initial + 2 retries = 3 attempts (NOT 6!), with effort stepped down each retry!
+    assert seen_efforts == ["xhigh", "high", "medium"]
+    # Telemetry recorded estimated aborted wire tokens for all 3 attempts (~1000+ in, ~200+ out each)!
+    assert llm.telemetry.total.calls == 3
+    assert llm.telemetry.total.input_tokens >= 2500
+    assert llm.telemetry.total.output_tokens >= 500
+    assert llm.telemetry.estimated_cost_usd() > 0
+    assert any("recorded estimated aborted wire usage" in lg for lg in sess.logs)
+
+    # 2. elapsed_retry >= max_retry_total_sec is checked on EVERY retry iteration
+    # (stops before exhausting all 5 RETRY_WAITS!)
+    hits_429 = {"n": 0}
+
+    def slow_429_handler(_req: httpx.Request) -> httpx.Response:
+      hits_429["n"] += 1
+      return httpx.Response(429, text="rate limited")
+
+    llm_cap = LLMClient(
+        cfg,
+        transport=httpx.MockTransport(slow_429_handler),
+        retry_waits=(0.05, 0.05, 0.05, 0.05, 0.05),
+        max_retry_total_sec=0.04,
+    )
+    try:
+      try:
+        await llm_cap.complete(
+            messages=[{"role": "user", "content": "hi"}],
+            tools=None,
+            session=FakeSession(),
+            phase="solve",
+        )
+        raise AssertionError("expected 429 HTTPStatusError")
+      except Exception:
+        pass
+    finally:
+      await llm_cap.aclose()
+    # First retry sleeps 0.05s > 0.04s ceiling -> aborts on attempt 2 (NOT attempt 6!)
+    assert hits_429["n"] == 2
+
+  asyncio.run(_run())
+
+
+def test_v32_fix_round_cost_watchdog_deadline_nudge_and_pack_rescue() -> None:
+  async def _run() -> None:
+    instr = (
+        "Compile division specifications and package all files into "
+        "output/submission.zip. " + ("spec detail " * 80)
+    )
+
+    # A. hard_cost_usd is enforced INSIDE fix-r1 (stops immediately when budget reached!)
+    cfg_cost = HarnessConfig.from_env({
+        "MODEL_NAME": "gemini-4-neon",
+        "MODEL_BASE_URL": "http://mock/v1",
+        "AEGIS_COST_SOFT_USD": "0.50",
+        "AEGIS_COST_HARD_USD": "1.00",
+        "AEGIS_MAX_FIX_TURNS": "20",
+    })
+    fix_turns_seen = {"n": 0}
+
+    class _FixCostLLM:
+      api_style = "openai"
+      context_window = 1_048_576
+      output_ceiling = 65_536
+      max_output = 65_536
+      last_prompt_tokens = 0
+
+      def __init__(self) -> None:
+        self.telemetry = TokenTelemetry(cfg_cost.spec)
+        self.solve_n = 0
+
+      async def complete(self, **kw: Any) -> Reply:
+        phase = str(kw.get("phase"))
+        r = Reply()
+        if phase == "intake":
+          r.text, r.finish = "Plan", "stop"
+          return r
+        if phase == "solve":
+          self.solve_n += 1
+          if self.solve_n == 1:
+            r.add_call_delta({
+                "index": 0,
+                "id": "s1",
+                "function": {
+                    "name": "write_file",
+                    "arguments": json.dumps(
+                        {"path": "/app/output/submission.zip", "content": "PKv1"}
+                    ),
+                },
+            })
+            r.finalize_calls(1)
+            r.finish = "tool_calls"
+            return r
+          r.text, r.finish = "Wrote output/submission.zip", "stop"
+          return r
+        if phase == "verify-r1":
+          r.text = "VERDICT: FAIL\nSCOPE: FULL\nDEFECTS:\n- [CRITICAL G-GATE] Missing section 2."
+          r.finish = "stop"
+          return r
+        if phase == "fix-r1":
+          fix_turns_seen["n"] += 1
+          # Push telemetry past $1.00 hard cap on turn 2 of fix-r1!
+          if fix_turns_seen["n"] == 2:
+            self.telemetry.record("fix-r1", input_tokens=10_000, output_tokens=100_000)
+          r.add_call_delta({
+              "index": 0,
+              "id": f"f_{fix_turns_seen['n']}",
+              "function": {"name": "list_files", "arguments": "{}"},
+          })
+          r.finalize_calls(fix_turns_seen["n"])
+          r.finish = "tool_calls"
+          return r
+        r.text, r.finish = f"Wrapped {phase}", "stop"
+        return r
+
+      async def aclose(self) -> None:
+        pass
+
+    sess_cost = FakeSession(instruction=instr, time_left_sec=3600.0)
+    orch_cost = AegisOrchestrator(sess_cost, cfg_cost, llm=_FixCostLLM())  # type: ignore[arg-type]
+    await orch_cost.run()
+    assert fix_turns_seen["n"] == 2  # halted by hard_cost_usd inside fix-r1, NOT 20!
+    assert any("fix-r1]: estimated cost" in lg and "reached hard cap" in lg for lg in sess_cost.logs)
+
+    # B. Zero-Deliverable Packaging Deadline Guard (<=5 turns left) AND fix-r1-pack
+    # emergency rescue when fix-r1 hits turn cap with 0 files in output/!
+    cfg_pack = HarnessConfig.from_env({
+        "MODEL_NAME": "gemini-4-neon",
+        "MODEL_BASE_URL": "http://mock/v1",
+        "AEGIS_COST_SOFT_USD": "14.0",
+        "AEGIS_COST_HARD_USD": "20.0",
+        "AEGIS_MAX_FIX_TURNS": "8",
+    })
+    pack_calls: list[dict[str, Any]] = []
+
+    class _ZeroDelivLLM:
+      api_style = "openai"
+      context_window = 1_048_576
+      output_ceiling = 65_536
+      max_output = 65_536
+      last_prompt_tokens = 0
+
+      def __init__(self) -> None:
+        self.telemetry = TokenTelemetry(cfg_pack.spec)
+        self.solve_n = 0
+        self.pack_n = 0
+
+      async def complete(self, **kw: Any) -> Reply:
+        phase = str(kw.get("phase"))
+        pack_calls.append({
+            "phase": phase,
+            "last_user": _v31_last_user_text(kw["messages"]),
+            "all_text": " ".join(
+                str(m.get("content") or "") for m in kw["messages"][-3:]
+            ),
+        })
+        r = Reply()
+        if phase == "intake":
+          r.text, r.finish = "Plan", "stop"
+          return r
+        if phase == "solve":
+          self.solve_n += 1
+          # Writes only to /tmp/ (scratch), never to output/!
+          if self.solve_n == 1:
+            r.add_call_delta({
+                "index": 0,
+                "id": "tmp1",
+                "function": {
+                    "name": "write_file",
+                    "arguments": json.dumps(
+                        {"path": "/tmp/draft_spec.docx", "content": "DRAFT"}
+                    ),
+                },
+            })
+            r.finalize_calls(1)
+            r.finish = "tool_calls"
+            return r
+          r.text, r.finish = "Drafted specs in /tmp/.", "stop"
+          return r
+        if phase == "verify-r1":
+          r.text = "VERDICT: FAIL\nSCOPE: FULL\nDEFECTS:\n- [CRITICAL G-GATE] Missing output/submission.zip."
+          r.finish = "stop"
+          return r
+        if phase == "fix-r1":
+          # Keeps working on /tmp/ until hitting 8/8 turn cap!
+          r.add_call_delta({
+              "index": 0,
+              "id": f"fx_{len(pack_calls)}",
+              "function": {"name": "list_files", "arguments": "{}"},
+          })
+          r.finalize_calls(len(pack_calls))
+          r.finish = "tool_calls"
+          return r
+        if phase == "fix-r1-pack":
+          self.pack_n += 1
+          if self.pack_n == 1:
+            r.add_call_delta({
+                "index": 0,
+                "id": "pk1",
+                "function": {
+                    "name": "write_file",
+                    "arguments": json.dumps(
+                        {"path": "/app/output/submission.zip", "content": "PK_RESCUED"}
+                    ),
+                },
+            })
+            r.finalize_calls(1)
+            r.finish = "tool_calls"
+            return r
+          r.text, r.finish = "Rescued and packaged /app/output/submission.zip.", "stop"
+          return r
+        r.text, r.finish = f"Wrapped {phase}", "stop"
+        return r
+
+      async def aclose(self) -> None:
+        pass
+
+    sess_pack = FakeSession(instruction=instr, time_left_sec=3600.0)
+    orch_pack = AegisOrchestrator(sess_pack, cfg_pack, llm=_ZeroDelivLLM())  # type: ignore[arg-type]
+    final_msg = await orch_pack.run()
+
+    # 1. 5-turn zero-deliverable packaging deadline fired inside fix-r1!
+    assert any(
+        "DELIVERABLE PACKAGING DEADLINE — 5 TURNS LEFT" in c["all_text"]
+        for c in pack_calls
+        if c["phase"] == "fix-r1"
+    )
+    # 2. Emergency fix-r1-pack rescue launched after fix-r1 hit 8/8 with 0 output files!
+    rescue_calls = [c for c in pack_calls if c["phase"] == "fix-r1-pack"]
+    assert len(rescue_calls) == 2
+    assert "EMERGENCY PACKAGING RESCUE" in rescue_calls[0]["last_user"]
+    # 3. Deliverable successfully packaged & final summary updated!
+    assert sess_pack.files.get("/app/output/submission.zip") == b"PK_RESCUED"
+    assert "Rescued and packaged" in final_msg
+
+  asyncio.run(_run())

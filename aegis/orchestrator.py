@@ -46,6 +46,8 @@ MAX_INTAKE_TURNS = 14
 MAX_VERIFIER_TURNS = 10
 MAX_TRIVIAL_TURNS = 25
 HARD_WRAPUP_LEAD_TURNS = 15
+DELIVERABLE_PACK_DEADLINE_TURNS = 5
+MAX_PACK_RESCUE_TURNS = 6
 MIN_VERIFIER_TIME_SEC = 300.0
 WRAPUP_MAX_SEC = 90.0
 MAX_FORCED_VERDICT_SEC = 120.0
@@ -262,6 +264,12 @@ An independent reviewer verified the engineering design, geometry, calculations,
 3. When a transcribed value disagrees between files, correct the transcription to match the governing source and the computed design — never alter the design to match a typo.
 4. Re-run `audit_constraint_register` — resolve ALL high-precision findings (`uncovered_docs`, `citation_mismatches`, `secondary_cross_ref`, relevant `uncovered_ifc_psets`), and treat `advisory_uncited_candidates` strictly as a **selective checklist** (register ONLY genuinely governing project requirements, NEVER superseded / adjacent-parcel / distractor files!) — plus `audit_tables_reconcile` and `audit_zip`/`audit_xlsx` on repackaged files, then reply with your updated final engineering summary.
 You have at most {max_turns} tool turns for this register-scoped fix."""
+
+EMERGENCY_PACK_PROMPT = """\
+[EMERGENCY PACKAGING RESCUE — {max_turns} TURNS MAX] Your fix round reached its turn limit with ZERO non-empty deliverable files on disk in the required output directory.
+1. **PROHIBITED**: Do NOT perform any new analysis, drafting, reading of source specs, or editing of design logic.
+2. **MANDATORY**: Immediately locate your existing completed drafts/scripts (including any in `/tmp/` or working directories) and assemble/zip/copy them directly into the exact required output path(s) (e.g., `output/submission.zip` or required deliverable path).
+3. Verify every required output file exists and is non-empty on disk (running `audit_zip` / `audit_xlsx` / `ls -la` as needed), then reply immediately with your final engineering summary."""
 
 
 def is_trivial_task(
@@ -726,6 +734,89 @@ class AegisOrchestrator:
     )
     return await execute_tool(name, args, ctx)
 
+  async def _count_output_deliverables(
+      self, baseline_files: set[str], *, fallback_wrote: bool = False
+  ) -> int:
+    """Counts non-empty deliverable files in `output/` (or new workspace files).
+
+    100% generic: checks any `output/` directory when the prompt mentions
+    `output/` or an `output/` dir exists in `workdir`, otherwise checks newly
+    created non-scratch workspace files relative to `baseline_files`.
+    """
+    expects_output_dir = bool(
+        re.search(r"(?:^|[\s`'\"(/])output/", self.session.instruction or "", re.I)
+    )
+    wd = shlex.quote(self.session.workdir or "/")
+    check_script = (
+        "python3 -c 'import json, os, sys\n"
+        "wd = sys.argv[1]\n"
+        "raw_base = json.loads(sys.argv[2])\n"
+        "expects_out = sys.argv[3] == \"1\"\n"
+        "base = set(raw_base) | {os.path.relpath(b, wd) for b in raw_base if b.startswith(\"/\")}\n"
+        "skip = {\".git\", \"__pycache__\", \"node_modules\", \".venv\", \".pytest_cache\"}\n"
+        "has_out_dir = False\n"
+        "out_files = []\n"
+        "new_files = []\n"
+        "for root, dirs, files in os.walk(wd):\n"
+        "  dirs[:] = [d for d in dirs if d not in skip and not d.startswith(\".\")]\n"
+        "  rel_dir = os.path.relpath(root, wd)\n"
+        "  depth = 0 if rel_dir == \".\" else rel_dir.count(os.sep) + 1\n"
+        "  if depth <= 2 and os.path.basename(root) == \"output\":\n"
+        "    has_out_dir = True\n"
+        "  for fn in files:\n"
+        "    if fn.startswith(\".\") or fn.endswith((\".pyc\", \".tmp\")):\n"
+        "      continue\n"
+        "    fp = os.path.join(root, fn)\n"
+        "    rel = os.path.relpath(fp, wd)\n"
+        "    try:\n"
+        "      sz = os.path.getsize(fp)\n"
+        "    except OSError:\n"
+        "      continue\n"
+        "    if sz <= 0:\n"
+        "      continue\n"
+        "    if rel.startswith(\"output/\") or \"/output/\" in rel:\n"
+        "      out_files.append(rel)\n"
+        "    if rel not in base:\n"
+        "      new_files.append(rel)\n"
+        "chosen = out_files if (expects_out or has_out_dir) else new_files\n"
+        "print(json.dumps({\"aegis_deliverable_count\": len(chosen), \"files\": sorted(chosen)[:20]}))\n"
+        f"' {wd} {shlex.quote(json.dumps(sorted(baseline_files)[:2000]))} {'1' if expects_output_dir else '0'}"
+    )
+    try:
+      res = await self.session.exec(check_script, timeout_sec=15)
+      out_text = (res.get("output") or "").strip()
+      lines = [ln.strip() for ln in out_text.splitlines() if ln.strip()]
+      if lines:
+        try:
+          info = json.loads(lines[-1])
+          if isinstance(info, dict) and "aegis_deliverable_count" in info:
+            return int(info["aegis_deliverable_count"])
+        except ValueError:
+          pass
+        # Stub/test fallback (e.g., FakeSession echoing in-memory file paths)
+        wd_prefix = (self.session.workdir or "/").rstrip("/") + "/"
+        norm_base = set(baseline_files) | {
+            b[len(wd_prefix) :] for b in baseline_files if b.startswith(wd_prefix)
+        }
+        matched = 0
+        for ln in lines:
+          if _is_scratch_path(ln):
+            continue
+          rel = ln[len(wd_prefix) :] if ln.startswith(wd_prefix) else ln
+          if expects_output_dir:
+            if rel.startswith("output/") or "/output/" in rel:
+              matched += 1
+          elif ln not in norm_base and rel not in norm_base:
+            matched += 1
+        return matched
+      if res.get("exit_code", 1) == 0:
+        return 0
+    except (taskbridge.Cancelled, asyncio.CancelledError):
+      raise
+    except Exception:  # pylint: disable=broad-exception-caught
+      pass
+    return 1 if fallback_wrote else 0
+
   async def _snapshot_deliverables(
       self, round_idx: int, baseline_files: set[str]
   ) -> dict[str, Any]:
@@ -854,6 +945,7 @@ class AegisOrchestrator:
     head = ""
     turns = 0
     hard_wrapup_sent = False
+    pack_deadline_sent = False
     current_effort = effort
     length_stepdowns = 0
     stepdown_hold_turns = 0
@@ -998,6 +1090,40 @@ class AegisOrchestrator:
           messages[-1]["content"] += f"\n{wrap_directive}"
         else:
           _append_user_message(messages, wrap_directive)
+
+      # Zero-Deliverable Packaging Deadline Guard (<= 5 turns left in solve or fix-rN)
+      if (
+          not read_only
+          and require_deliverable
+          and not pack_deadline_sent
+          and max_turns is not None
+          and 0 < (max_turns - turns) <= DELIVERABLE_PACK_DEADLINE_TURNS
+      ):
+        out_count = await self._count_output_deliverables(
+            baseline_files, fallback_wrote=wrote_deliverable
+        )
+        if out_count == 0:
+          pack_deadline_sent = True
+          turns_left = max_turns - turns
+          await self.session.log(
+              f"aegis[{phase}]: firing [DELIVERABLE PACKAGING DEADLINE —"
+              f" {turns_left} TURNS LEFT] (0 non-empty deliverables in output)"
+          )
+          pack_msg = (
+              f"[DELIVERABLE PACKAGING DEADLINE — {turns_left} TURNS LEFT]: "
+              "ZERO non-empty deliverable files currently exist in the required"
+              " output directory! STOP all further drafting, reading, or editing"
+              " of scratch/temp files IMMEDIATELY. Use your remaining turns ONLY"
+              " to write and package your completed work into the exact required"
+              " output path(s) and verify the file exists and is non-empty on"
+              " disk!"
+          )
+          if messages and messages[-1].get("role") == "tool" and isinstance(
+              messages[-1].get("content"), str
+          ):
+            messages[-1]["content"] += f"\n{pack_msg}"
+          else:
+            _append_user_message(messages, pack_msg)
 
       # Check compaction-proof escalating checkpoints at turn boundaries
       if enable_checkpoint_nudge and not hard_wrapup_sent:
@@ -1748,6 +1874,17 @@ class AegisOrchestrator:
           )
           break
 
+        cur_cost = self.telemetry.estimated_cost_usd()
+        if (
+            self.cfg.solve_hard_cost_usd > 0
+            and cur_cost >= self.cfg.solve_hard_cost_usd
+        ):
+          await self.session.log(
+              f"aegis: skipping fix round {round_idx} (estimated cost"
+              f" ${cur_cost:.2f} >= hard cap ${self.cfg.solve_hard_cost_usd:.2f})"
+          )
+          break
+
         # Snapshot pre-fix deliverables before Fix R1 so regressions can roll back cleanly!
         pre_snapshot = await self._snapshot_deliverables(round_idx, initial_files)
         pre_summary = summary
@@ -1806,7 +1943,54 @@ class AegisOrchestrator:
               max_turns=fix_max_turns,
               update_final=True,
               enable_checkpoint_nudge=False,
+              require_deliverable=True,
+              initial_files=initial_files,
+              soft_cost_usd=self.cfg.solve_soft_cost_usd,
+              hard_cost_usd=self.cfg.solve_hard_cost_usd,
           )
+          # Emergency packaging rescue if fix-rN hit turn cap with 0 deliverables on disk
+          if fix_res.hit_turn_cap:
+            cur_cost = self.telemetry.estimated_cost_usd()
+            under_cost = (
+                self.cfg.solve_hard_cost_usd <= 0
+                or cur_cost < self.cfg.solve_hard_cost_usd
+            )
+            rem = self.session.time_left()
+            enough_time = rem is None or rem > self.finish_margin + 45.0
+            if under_cost and enough_time:
+              out_count = await self._count_output_deliverables(
+                  initial_files, fallback_wrote=bool(pre_snapshot.get("files"))
+              )
+              if out_count == 0:
+                await self.session.log(
+                    f"aegis: fix round {round_idx} hit turn cap with 0"
+                    f" deliverables on disk (est cost ${cur_cost:.2f});"
+                    f" launching emergency fix-r{round_idx}-pack"
+                    f" (max {MAX_PACK_RESCUE_TURNS} turns)"
+                )
+                _append_user_message(
+                    worker_messages,
+                    EMERGENCY_PACK_PROMPT.format(
+                        max_turns=MAX_PACK_RESCUE_TURNS
+                    ),
+                )
+                pack_res = await self._run_loop(
+                    messages=worker_messages,
+                    tools=worker_tools,
+                    phase=f"fix-r{round_idx}-pack",
+                    effort=solve_effort,
+                    read_only=False,
+                    stop_at_remaining=self.finish_margin,
+                    max_turns=MAX_PACK_RESCUE_TURNS,
+                    update_final=True,
+                    enable_checkpoint_nudge=False,
+                    require_deliverable=False,
+                    initial_files=initial_files,
+                    soft_cost_usd=None,
+                    hard_cost_usd=self.cfg.solve_hard_cost_usd,
+                )
+                if pack_res.text:
+                  fix_res = pack_res
           rolled_back = await self._verify_or_rollback_fix(round_idx, pre_snapshot)
           if rolled_back:
             summary = pre_summary

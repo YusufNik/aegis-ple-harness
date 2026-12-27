@@ -14,11 +14,12 @@ from typing import Any, Awaitable, Callable
 
 import httpx
 
-from aegis.config import HarnessConfig, ModelSpec, TokenTelemetry
+from aegis.config import HarnessConfig, ModelSpec, TokenTelemetry, step_down_effort
 import taskbridge
 
 RETRY_WAITS = (5, 15, 30, 60, 120)
 MAX_RETRY_TOTAL_SEC = 1140.0  # ~19 min outage-proof retry ceiling
+MAX_STREAM_STALL_RETRIES = 2  # cap consecutive stalled-stream retries per turn
 MAX_SINGLE_CALL_SEC = 1200.0  # 20 min hard cap on a single LLM call
 STREAM_IDLE_STALL_SEC = 300.0  # 5 min semantic-delta stall watchdog
 MAX_TOOL_ARGS_BYTES = 10 * 1024 * 1024
@@ -159,9 +160,26 @@ class CutOff(asyncio.TimeoutError):
 class StreamCut(LLMError):
   """Raised when an SSE stream ends without a finish reason or drops mid-turn."""
 
-  def __init__(self, message: str, reply: Reply | None = None):
+  def __init__(
+      self,
+      message: str,
+      reply: Reply | None = None,
+      *,
+      stalled: bool = False,
+  ):
     super().__init__(message)
     self.reply = reply
+    self.stalled = stalled
+
+
+def _apply_aborted_wire_usage(reply: Reply, payload_bytes: int) -> None:
+  """Estimates billed wire tokens when a stream aborts before a `usage` chunk."""
+  if reply.input_tokens or reply.output_tokens or reply.cache_read_tokens:
+    return
+  reply.input_tokens = max(1, payload_bytes // 4)
+  reply.output_tokens = max(0, reply._wire_bytes_received // 4)
+  reply.cache_read_tokens = 0
+  reply._usage_estimated = True
 
 
 class StreamBadRequest(LLMError):
@@ -357,6 +375,9 @@ class Reply:
     self.input_tokens: int = 0
     self.output_tokens: int = 0
     self.cache_read_tokens: int = 0
+    self._wire_bytes_sent: int = 0
+    self._wire_bytes_received: int = 0
+    self._usage_estimated: bool = False
     self._by_id: dict[str, int] = {}
     self._idx_to_key: dict[int, int] = {}
     self._call_order: dict[int, tuple[int, int]] = {}
@@ -1190,7 +1211,7 @@ class LLMClient:
         if max_retry_total_sec is None
         else max(0.0, float(max_retry_total_sec))
     )
-    self._stream_idle_stall_sec = max(1.0, float(stream_idle_stall_sec))
+    self._stream_idle_stall_sec = max(0.01, float(stream_idle_stall_sec))
 
     self.output_ceiling: int = cfg.max_output_tokens
     self.max_output: int = cfg.max_output_tokens
@@ -1436,7 +1457,11 @@ class LLMClient:
           stream=True,
       )
 
+    payload_raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    payload_bytes = len(payload_raw)
+
     reply = Reply()
+    reply._wire_bytes_sent = payload_bytes
     left = session.time_left() if session is not None else None
     if left is None:
       call_timeout: float | None = MAX_SINGLE_CALL_SEC
@@ -1445,7 +1470,7 @@ class LLMClient:
 
     async def _read_stream() -> None:
       async with self._http.stream(
-          "POST", url, headers=headers, json=payload
+          "POST", url, headers=headers, content=payload_raw
       ) as resp:
         if resp.status_code >= 400:
           body_bytes = await resp.aread()
@@ -1474,8 +1499,15 @@ class LLMClient:
           session.final_message = partial
       if isinstance(exc, (asyncio.CancelledError, taskbridge.Cancelled)):
         raise
+      _apply_aborted_wire_usage(reply, payload_bytes)
       raise CutOff(reply=reply) from None
+    except StreamCut as exc:
+      if exc.reply is None:
+        exc.reply = reply
+      _apply_aborted_wire_usage(exc.reply, payload_bytes)
+      raise
     except (httpx.HTTPError, httpx.StreamError) as exc:
+      _apply_aborted_wire_usage(reply, payload_bytes)
       raise StreamCut(
           f"HTTP stream interrupted: {type(exc).__name__}: {exc}",
           reply=reply,
@@ -1484,15 +1516,41 @@ class LLMClient:
     reply.finalize_calls(len(messages))
     return reply
 
-  async def _iter_sse_events(self, resp: httpx.Response):
+  async def _iter_sse_events(
+      self, resp: httpx.Response, reply: Reply | None = None
+  ):
     """Spec-compliant multiline SSE `data:` event iterator with stall watchdog."""
     buf: list[str] = []
     last_semantic = time.monotonic()
-    async for line in resp.aiter_lines():
+    line_iter = resp.aiter_lines().__aiter__()
+    while True:
+      remaining = self._stream_idle_stall_sec - (time.monotonic() - last_semantic)
+      if remaining <= 0:
+        raise StreamCut(
+            f"stream stalled for >{int(self._stream_idle_stall_sec)}s without"
+            " semantic events",
+            reply=reply,
+            stalled=True,
+        )
+      try:
+        line = await asyncio.wait_for(anext(line_iter), timeout=remaining)
+      except StopAsyncIteration:
+        break
+      except asyncio.TimeoutError:
+        raise StreamCut(
+            f"stream stalled for >{int(self._stream_idle_stall_sec)}s without"
+            " semantic events",
+            reply=reply,
+            stalled=True,
+        ) from None
+      if reply is not None:
+        reply._wire_bytes_received += len(line.encode("utf-8")) + 1
       if time.monotonic() - last_semantic > self._stream_idle_stall_sec:
         raise StreamCut(
             f"stream stalled for >{int(self._stream_idle_stall_sec)}s without"
-            " semantic events"
+            " semantic events",
+            reply=reply,
+            stalled=True,
         )
       if line == "":
         if buf:
@@ -1519,7 +1577,9 @@ class LLMClient:
   ) -> None:
     content_type = (resp.headers.get("content-type") or "").lower()
     if "application/json" in content_type:
-      data = json.loads((await resp.aread()).decode("utf-8", "replace"))
+      raw_body = await resp.aread()
+      reply._wire_bytes_received += len(raw_body)
+      data = json.loads(raw_body.decode("utf-8", "replace"))
       if "error" in data and data["error"]:
         raise classify_stream_error(data["error"])
       reply.update_usage(data.get("usage"))
@@ -1538,7 +1598,7 @@ class LLMClient:
       return
 
     corrupt_chunks = 0
-    async for raw in self._iter_sse_events(resp):
+    async for raw in self._iter_sse_events(resp, reply):
       stripped = raw.strip()
       if not stripped:
         continue
@@ -1637,7 +1697,7 @@ class LLMClient:
     done_items: list[dict[str, Any]] = []
     calls_by_item_id: dict[str, int] = {}
 
-    async for raw in self._iter_sse_events(resp):
+    async for raw in self._iter_sse_events(resp, reply):
       stripped = raw.strip()
       if not stripped:
         continue
@@ -1751,7 +1811,7 @@ class LLMClient:
     blocks_by_idx: dict[int, dict[str, Any]] = {}
     thinking_accum = []
 
-    async for raw in self._iter_sse_events(resp):
+    async for raw in self._iter_sse_events(resp, reply):
       stripped = raw.strip()
       if not stripped:
         continue
@@ -1821,7 +1881,8 @@ class LLMClient:
         reply.input_tokens or reply.output_tokens or reply.cache_read_tokens
     ):
       return
-    if reply.input_tokens > 0:
+    estimated = bool(getattr(reply, "_usage_estimated", False))
+    if not estimated and reply.input_tokens > 0:
       self.last_prompt_tokens = reply.input_tokens
     self.telemetry.record(
         phase,
@@ -1830,12 +1891,18 @@ class LLMClient:
         reply.cache_read_tokens,
     )
     if session is not None:
-      await session.usage(
-          self.model_name,
-          reply.input_tokens,
-          reply.output_tokens,
-          reply.cache_read_tokens,
-      )
+      if estimated:
+        await session.log(
+            f"llm[{phase}]: recorded estimated aborted wire usage"
+            f" (in~{reply.input_tokens:,}, out~{reply.output_tokens:,})"
+        )
+      else:
+        await session.usage(
+            self.model_name,
+            reply.input_tokens,
+            reply.output_tokens,
+            reply.cache_read_tokens,
+        )
 
   async def complete(
       self,
@@ -1850,25 +1917,29 @@ class LLMClient:
       head: str | None = None,
       on_context_full: Callable[[str], Awaitable[bool]] | None = None,
   ) -> Reply:
-    """Streams one completion with jittered retries, Retry-After, 400/413 recovery & usage."""
+    """Streams one completion with jittered retries, Retry-After, stall cap & wire accounting."""
     waits = iter(self._retry_waits)
     retry_started_at = time.monotonic()
     last_heartbeat = retry_started_at
+    current_effort = effort
+    consecutive_stall_cuts = 0
     while True:
       retry_after_hint: float | None = None
       try:
         reply = await self._stream_once(
             messages=messages,
             tools=tools,
-            effort=effort,
+            effort=current_effort,
             tool_choice=tool_choice,
             session=session,
             reserve=reserve,
             head=head,
         )
         if reply.finish is None:
-          await self._record_reply_usage(reply, phase, session)
-          raise StreamCut("stream ended before reporting a finish_reason")
+          _apply_aborted_wire_usage(reply, reply._wire_bytes_sent)
+          raise StreamCut(
+              "stream ended before reporting a finish_reason", reply=reply
+          )
         await self._record_reply_usage(reply, phase, session)
         return reply
       except CutOff as exc:
@@ -1893,6 +1964,7 @@ class LLMClient:
           raise
         if not (exc.status_code in (408, 409, 429) or exc.status_code >= 500):
           raise
+        consecutive_stall_cuts = 0
         retry_after_hint = exc.retry_after
         failure: Exception = exc
       except StreamBadRequest as exc:
@@ -1906,14 +1978,35 @@ class LLMClient:
         raise
       except StreamCut as exc:
         await self._record_reply_usage(exc.reply, phase, session)
+        is_stall = bool(exc.stalled) or ("stream stalled" in str(exc).lower())
+        if is_stall:
+          consecutive_stall_cuts += 1
+          if consecutive_stall_cuts > MAX_STREAM_STALL_RETRIES:
+            if session is not None:
+              await session.log(
+                  f"llm[{phase}]: aborting after {MAX_STREAM_STALL_RETRIES}"
+                  f" consecutive stream-stall retries ({str(exc)[:200]})"
+              )
+            raise
+        else:
+          consecutive_stall_cuts = 0
+        lowered = step_down_effort(self.spec, current_effort)
+        if lowered and lowered != current_effort:
+          if session is not None:
+            await session.log(
+                f"llm[{phase}]: stepping down effort {current_effort} ->"
+                f" {lowered} after StreamCut"
+            )
+          current_effort = lowered
         failure = exc
+
+      elapsed_retry = time.monotonic() - retry_started_at
+      if elapsed_retry >= self._max_retry_total_sec:
+        raise failure
 
       base_wait = next(waits, None)
       if base_wait is None:
         if self._custom_retry_waits:
-          raise failure
-        elapsed_retry = time.monotonic() - retry_started_at
-        if elapsed_retry >= self._max_retry_total_sec:
           raise failure
         base_wait = 90.0
 
