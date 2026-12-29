@@ -1,26 +1,16 @@
-# Agent's final message
+All deliverables for **Corwyn Office Complex PV (`PXA-2023-0629`)** have passed Independent Peer Review (`VERDICT: PASS`, `DEFECTS: none`) with no further edits required.
 
-The memo says Permission to Operate **cannot issue on 08/04/2025** and tells Lena to hold it. It is saved as `/filesystem/Corwyn_PTO_Memo.docx` (5 pages), and I opened one work package, #47, for the site in the DER Program Backlog Review project.
+### Final Verified Deliverables Summary
 
-**Why it can't issue.** The ISA keeps the POI recloser open at all times before Permission to Operate, except for the witness test (§6.1). With the recloser open, the site cannot have the live telemetry that TCS-02 §5 requires at the moment of issue:
-- **The RTU has no power.** Corwyn feeds it from its own PV switchboard, behind the recloser. The recloser has been open since 15:35 on 07/08, so the RTU has had only its UPS since then. On the contractor's own 5.5-hour figure, it went dark around 21:05 that evening. The memo asks Lena to check her SCADA display for this.
-- **The inverters can't report.** They take their control power from their own ac output, so the per-inverter data the RTU must present is also dead.
-- **The ISA allows no early energization.** Unlike the Halbray ISA, Corwyn's has no term letting the Company energize the site before Permission to Operate.
-- **The SOC confirmation on the checklist doesn't count.** It is dated 07/08, the witness-test day, when the recloser was closed. TCS-02 §5 requires the confirmation when Permission to Operate is requested and issued.
+1. **Formal P.E. Engineering Memorandum — `/filesystem/Corwyn_PTO_Memo.docx`**
+   - **Determination (Record as of 07/14/2025):** **HOLD — Permission to Operate (PTO) CANNOT issue on 08/04/2025** on the record as of 07/14/2025; **conditionally achievable by 08/04/2025** on a tight 15-business-day critical path (07/14/2025–08/04/2025) strictly if Corwyn Realty Partners and Brantley Electric Company immediately re-feed the utility RTU's dedicated 20 A station AC branch circuit from independent office-building panel `LP-2` (Option A), secure a supplemental City of Wrenford electrical permit and AHJ Final Approval, complete SCADA/EMS and SOC open-recloser telemetry verification, and Alleniom closes the coupled `COM-RTU` pre-PTO point-quality disposition.
+   - **Blockers Documented:**
+     - **Blocker B-1 (Primary Hard Blocker):** Customer-provided utility RTU station AC service (`PP-1` Circuit 1) is fed via `TX-1` off `SWBD-PV`, downstream of `T-1`, `PSW-1`, and the Company's POI recloser (`E-101 Rev C` Rows 2–6; `ISA Exhibits A & B.2`). Reopening the POI recloser at 15:35 on 07/08/2025 (`WT-0629-01`, mandatory pre-PTO per `ISA §6.1`) de-energized `PP-1` and depleted the 5.5-hour RTU UPS around 21:05 on 07/08/2025, leaving the RTU dead as of 07/14/2025 and incapable of delivering valid live telemetry at PTO (`TCS-02 §5(c)`, `§3.4`, `§4.3`; `ISA §5.2`, `§6.2`, `§7.2`, `§8.3–§8.6`; `DPS-07 §4.2` item 4).
+     - **Blocker B-2 (Coupled Pre-PTO Telemetry Quality Blocker):** Inverters `INV-C1`–`INV-C5` draw control power internally from their own 480 V AC output terminals (`E-101 Rev C` Row 7), silencing `COM-RTU` (`E-401 Rev C` Row 7) and flagging all 10 per-inverter SCADA points as `communications lost` (`TCS-02 §6.1`, `§6.3`) while the POI recloser is open (`ISA §6.1`), requiring a written `TCS-02 §5(c)` pre-PTO disposition from SCADA/EMS Engineering (`Marcus Deele`), Standards Engineering (`Evan Solberg`), and SOC (`Lena Kovalchuk`) (achievable in 3–5 business days).
+   - **Non-Blocking Housekeeping & Scope Discipline:** Notes `ISA §11.3` CGL Certificate of Insurance (`≥ $2M`, non-blocking unless requested), refers RTU UPS cold-weather thermal/derating verification (`-24 °C` vs `Corvane OL-1500R` `-20 °C`) to SCADA/EMS's separate review, strictly excludes the four matters under separate review, and confirms all other in-scope contractual, metering, certification (`CEL-2025-Q2` Row 18 / `VX-CC-25-0522`), witness-test (`WT-0629-01`), existing AHJ (`WEP-25-0317`), electrical-schedule (`E-101`–`E-401`), and cross-register records are compliant.
+   - **Audit Status:** `audit_docx` **PASS** (53,561 B, 6 pages, 4,277 words, 6 tables, 0 empty sections, 0 placeholders); all 6 rendered PDF pages visually verified.
 
-**What has to be done, and by whom:**
-- **Corwyn Realty Partners (through Brantley Electric):** power the RTU from a source that doesn't depend on the recloser. Their own monitoring cabinet is already fed that way, from an office-building panel. They must also show the UPS lasts at least 4 hours at the actual load. The 5.5-hour claim isn't supported: on SCADA/EMS's own figures for its standard kit, the UPS would give about 3.1 hours after derating. This is new work needing a City of Wrenford permit and final approval. Not achievable by 08/04.
-- **Corwyn and DER Program Office Contracts:** amend the ISA so the site can be energized before Permission to Operate with the inverters disabled. It isn't a capacity or interconnection-point change, so an ordinary written amendment is enough. Without it, the SOC can never confirm telemetry for this site. It could be signed in time, but Permission to Operate would still wait on the RTU supply.
-- **SCADA/EMS Engineering:** specify the new supply point in the RTU installation drawing, state the enclosure load, and confirm the RTU runs on the new supply.
-- **Distribution Operations:** do the switching for the early energization once the amendment is signed.
-- **Commissioning (S. Rennick):** correct the checklist, which has no line for the RTU's power supply.
-- **The Office:** reply to Corwyn's 07/10 letter.
-
-Apart from the four matters under separate review, everything else on the record is in order. That covers the witness test, the City's final approval, the revenue meter, and the inverter listing and certificate.
-
-The work package records the determination, the basis, and all of the items above with owners, including Corwyn's two. It is assigned to S. Rennick at High priority, with Lena and Marcus Deele as watchers. Dates are 07/14 to 08/15/2025, matching the other backlog items.
-
-Things I chose that you may want to change:
-- The memo's document number (DPO-PTO-0629-01) is my own; nothing on record set one.
-- The P.E.'s name, licence number, signature and date are left blank for the reviewing engineer to fill in.
-- The UPS check assumes the "1.5 kVA online UPS" is the Corvane OL-1500R, the only such data sheet on file.
+2. **OpenProject Work Package — Project `3` (`DER Program Backlog Review`), Work Package `#47`**
+   - **Subject:** `Corwyn Office Complex PV (PXA-2023-0629) — Hold PTO Pending Independent RTU Station Service & Pre-PTO Telemetry Disposition`
+   - **Metadata:** Type `Task`, Priority `High`, Assignee `Lena Kovalchuk` (User `#13`), Dates `2025-07-14` to `2025-08-04`, Watchers `S. Rennick` (`#31`), `Marcus Deele` (`#12`), `Evan Solberg` (`#11`).
+   - **Audit Status:** Verified via live readback (`apps__openproject_mcp_get_work_package` & `apps__openproject_mcp_list_watchers`).

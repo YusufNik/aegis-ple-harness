@@ -1,28 +1,23 @@
-# Agent's final message
+All three Round-1 documentation/traceability findings have been corrected in `output/DSR_Ph3_Resubmittal_Memo_10312026.docx` (with zero changes to engineering calculations, quantities, costs, or schedule recommendations), re-audited, and visually verified across all 6 pages:
 
-The memo to Garrett is drafted for your signature, dated 10/31/2026. Short answer: we can't commit to 11/30 for the L-4 revision today. The drafting itself fits, but four things outside it have to be settled by Friday 11/13 first. I didn't change any project files.
+### Peer-Review Corrections Applied
+1. **Street-Frontage Tree Species (`Table 1, Row 4`):** Replaced `(Pro. glandulosa / Chi. linearis)` with the exact three species from `Design-Drafting/Landscape/DSR_Ph3_Landscape_L1-L4.pdf` (Sheet L-1 Plant Schedule p. 3; Sheet L-2 p. 7) and `DSR_Ph3_Turf_Planting_Tabulation.xlsx` (`Frontage & Trees`): **`(Chilopsis linearis, Parkinsonia × 'Desert Museum', Prosopis 'Phoenix' — CHL/PAR/PBR)`**.
+2. **Sight-Triangle & Easement Citations (`Table 1, Rows 1 & 3` and `Section 1.1`):**
+   - Updated **Windmill Ln. (Row 1, Sta. 22+80)** to cite **`TM Cond. 6 / CCC § 30.52.025`** (`TM-22-500041_Conditions_of_Approval_03142022.pdf`).
+   - Moved the **`(L-4 Note 4)`** sight-triangle citation to **Rainbow Blvd. entry frontage (Row 3)** per Sheet L-4 Note 4 (p. 16), and added the recorded **10-ft westerly NV Energy PUE (`PTR Exc. 7`)**, **LVVWD easement (`PTR Exc. 8`)**, **SWG `GRS-1`**, and **north 20-ft dry utility tie-in**.
+   - Aligned `Section 1.1` Bullet 2 to match (`TM Cond. 6 / CCC § 30.52.025; L-4 Note 4 at Rainbow Blvd. entry: 24" max height`).
+3. **Landscape Plan Issue Date vs. Supporting Worksheet Date (`Section 1` & `Table 2, Row 1`):**
+   - Updated `Section 1` to cite Ocotillo Landscape Studio's **`08/21/2026` landscape sheets (`L-1`–`L-4`)** alongside the **`08/15/2026` supporting worksheets** (`DSR_Ph3_Turf_Planting_Tabulation.xlsx`, `DSR_Irrigation_Demand_Worksheet.xlsx`, `DSR_Ph3_Water_Budget.xlsx`).
+   - Updated `Table 2, Row 1` to **`Baseline 08/21/2026 Submittal (08/15/2026 worksheets; 58 st. / 74 tot. trees; 18,400 sf turf)`**.
 
-**What has to happen first:**
-1. **Planning's written answer on TM Condition 14.** If Comprehensive Planning calls the landscape revision a "significant change," a hearing before the TAB and then the Planning Commission must come before any staff approval. The 11/18 TAB filing deadline (10/28) has already passed and the next TAB is 12/16, so 12/18 would be lost. Our case is good: the 2022 Phase 1/2 approved plan already uses 1 tree per 20 lf with the same species. It stays good only if we keep the street trees separate from Bea's 10/30 park changes.
-2. **Garrett's decision on the park.** L-4 requires a revised annual irrigation demand, and the park lawn is 2.32 of today's 3.28 ac-ft/yr. With the 150 added trees, the total runs 2.3 to 4.2 ac-ft/yr depending on what happens to the lawn. Counsel's turf exemption conflicts with SNWA Bulletin WRC-2024-07, which says HOA park parcels are covered regardless of zoning.
-3. **Placement check.** 208 trees at 20 ft spacing leaves no slack. Trees can't go in sight triangles or utility easements, and the CAD base still has easements from the 2022 tentative map exhibit only. Sheet L-4 also shows an entry at Rainbow that the fire-access plan and traffic study don't have.
-4. **Frontage check.** The County will verify our 4,160 lf against the map. The civil control points give about 665 ft on Rainbow (we counted 420) and about 2,640 ft on Windmill (we counted 2,560). That works out to roughly 225 trees, not 208.
+---
 
-**Schedule:** Phases 1–2 recorded 12/23/2024, so the Phase 3 map deadline is probably 12/23/2026; Planning still has to confirm. An 11/30 resubmittal leaves the County 14 business days before 12/18, against its stated 20; Phase 2's second round took 37 days. The memo recommends locking the landscape set by 11/13.
-
-**Bond:** the added trees raise the estimate by $74,625, from $5,357,000 to about $5,432,000.
-
-**Before you sign:**
-- **Judgement calls:**
-  - Marcus should confirm the 665/2,640 ft figures.
-  - "Several hundred more trees" if interior streets count is an order-of-magnitude estimate from the ~8,300 lf of curb in the estimate.
-  - The memo comments on counsel's turf position, so decide whether to copy Adrienne Vogel.
-- **Garrett asked for calls, not email.** The memo says you'll call him Monday.
-- **Not in the memo:**
-  - The CCWRD sewer capacity letter expired 09/30/2026.
-  - Two tracker dates fall on weekends (11/07 and 11/22).
-  - Ocotillo's $14,300 budget may not cover the re-layout.
-  - I found no record that the County agreed in advance to the estimate's $500K lump-sum allowances.
-
-Files are in `output/`:
-- DSR_Ph3_L-4_Street_Tree_Memo_to_Callaway_2026-10-31.docx
+### Updated Deliverable & Verification Summary
+- **Deliverable:** `output/DSR_Ph3_Resubmittal_Memo_10312026.docx` (`57,649 B`, 6 pages, signed/dated **October 31, 2026** for **Max Braddock**, addressed to **Garrett Nokes, Callaway Land Partners**).
+- **Audits Passed:**
+  - `audit_docx`: **PASS** (`10` headings, `10` tables, `0` empty sections, `0` placeholders, `4,375` words).
+  - Visual QA (`render_pdf_page` via LibreOffice PDF export): **6 balanced pages**, zero table splits, zero orphan pages, verified updated Table 1 and Table 2 typography and citations on Pages 2–3.
+- **Unchanged Core Engineering Verdict:**
+  - **Cannot commit to 11/30/2026** on Garrett's requested L-4 clerical-redline approach (nor hold 12/18/2026 recordation): `11/30/2026 + 20 business days` CCPW review lands `12/28/2026` (`12/29/2026` excl. Christmas), missing both `12/18/2026` and the true **NRS 278.360 statutory deadline of `12/23/2026`** (2 years from `12/23/2024` Phase 1–2 recordation `NFM-24-0118`, Book 175 Page 60).
+  - **L-4 Impact:** `4,160 lf` → **208 street trees** (`+150` trees, `224` total), **`+300,000 gal/yr` (`+0.92 ac-ft/yr`)**, **`+$74,625`** direct bond delta (`$5,357,000` → `$5,432,000` before turf/civil revisions) plus up to `+1,500 LF` unbudgeted root barrier (`L-1 Detail 6`) and `30%` 15-yr Shade Coverage Exhibit (`CP-PW-GM-2025-04`).
+  - **Interlocking Blockers Required Before Resubmittal:** Resolve Parcel A `18,400 sf` nonfunctional turf (`WRC-2024-07 §§ 2–5`, `§ 30.64.030(j)`, `12/31/2026` cutoff; Condition 14 Enterprise TAB `11/18` cutoff missed `10/28`, next cutoff `11/25` for `12/16` TAB); realign Storm Drain Line A south of the recorded 20-ft north-boundary dry utility easement (`U-1/U-5/M-2/M-4` + `M-3` bearing fix); renew expired CCWRD sewer confirmation `CCWRD-SCC-2025-1187` (`U-2`); establish permanent second fire access with CCFD (`F-1/F-2`); audit `8.1` vs. `6.4 ac-ft` detention (`G-3`); verify NDEP `NVR100000` coverage and add ESC sheet (`G-8`); and file written partial release for the **`$1,100,000` Phase 2 offsite bond** (`SU-2222-2023-Ph2`, accepted `03/17/2025`).
