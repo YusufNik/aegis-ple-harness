@@ -58,9 +58,9 @@ All tables below document the auxiliary experiments referenced in the Kaggle Wri
 | `data-hall-device-takeoff` | Same `v3.2` ZIP with bare R7 box (`-$62.16`, `$17,933.05`) | `E-12` **PASS** (14/14 mandatory), failed `E-21` | **`0.949143`** | **`+58.39 pp`** |
 | `data-hall-device-takeoff` | Observed `v2.0` Neon run (bare R7 box, `$17,933.05`) | Failed `E-15` (comma), `E-21` | `0.931752` | `+56.65 pp` |
 | `heat-rejection-life-cycle-cost` | DXF parameter reconstruction on submitted `v3.2` ZIP (`CT_SCHEDULE_ANNEX.dxf` `CWSOFFSET` edited `11.55 -> 11.4`, matching pre-fix Solve) | Grader recomputed **`12,608 kgal`** (`> 12,600` cap, `H07` FAIL) | `0.371429` | — |
-| `heat-rejection-life-cycle-cost` | Submitted `v3.2` ZIP after Verify-triggered `fix-r1` (`CWSOFFSET=11.55`, plus updated psychrometrics & constraint register) | Grader recomputed **`12,594 kgal`** (`<= 12,600` cap, `H07` PASS) | **`0.678085`** | **`+30.67 pp`** |
+| `heat-rejection-life-cycle-cost` | Submitted `v3.2` ZIP (`CWSOFFSET=11.55`; sole difference vs reconstructed ZIP above) | Grader recomputed **`12,594 kgal`** (`<= 12,600` cap, `H07` PASS) | **`0.678085`** | **`+30.67 pp`** |
 
-*Note on `heat-rejection-life-cycle-cost`: Because the pre-fix Solve ZIP was overwritten in place by `fix-r1`, the `0.371429` score comes from a deterministic DXF parameter reconstruction (`11.55 -> 11.4` on the submitted ZIP); the complete Verify-triggered `fix-r1` revision also updated psychrometric calculations and the constraint register, so `+30.67 pp` reflects the full Verify-triggered revision rather than `CWSOFFSET` alone.*
+*Note on `heat-rejection-life-cycle-cost`: Because `fix-r1` overwrote the pre-fix Solve ZIP in place, the exact score of the original complete pre-fix package is unknown. Comparing the two ZIPs directly, their sole content difference is `CT_SCHEDULE_ANNEX.dxf` `CWSOFFSET` (`11.55 -> 11.4`), which deterministically reproduces the `+30.67 pp` jump (`0.371429 -> 0.678085`, `12,608 -> 12,594 kgal`); the actual `fix-r1` revision also edited psychrometric calculations and the constraint register.*
 
 ### 2. Fixed-Model Budget-Cap & Verify-OFF Runs (`gemini-helium`, Frozen `v3.2`, `0` Judge Calls)
 
